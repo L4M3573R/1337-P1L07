@@ -25,6 +25,13 @@ OPENDBC = 'opendbc_repo/opendbc/'
 
 # (feature, [(file, regex that must match)], [test paths])
 FEATURES = [
+  ('Elantra stands 3.5 m behind a stopped car and rolls up when the queue moves (2026-11-30)',
+   [(STARPILOT + 'longitudinal/standing_gap.py', r'STAND_GAP_M = 3\.5'), (STARPILOT + 'longitudinal/queue_creep.py', r'class QueueCreep'),
+    ('openpilot/selfdrive/controls/plannerd.py', r'apply_queue_creep'),
+    ('openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.py', r'closer_stopped_gap_m'),
+    (STARPILOT + 'conditional_mode/stop_release.py', r'rolling_ok_until_ns'), (STARPILOT + 'longitudinal/force_stop.py', r'self\.lead_stop_gap_m')],
+   [STARPILOT + 'longitudinal/tests/test_queue_creep.py', STARPILOT + 'longitudinal/tests/test_standing_gap_sim.py',
+    STARPILOT + 'conditional_mode/tests/test_stop_release.py']),
   ('OS images download from the home Unraid box first, upstream servers as fallbacks',
    [('scripts/agnos_mirror.py', r'MIRROR = '), ('openpilot/common/hardware/comma/agnos.json', r'"url": "http://100\.127\.177\.42:8791/system-')],
    ['openpilot/common/hardware/comma/tests/test_agnos_mirror.py']),

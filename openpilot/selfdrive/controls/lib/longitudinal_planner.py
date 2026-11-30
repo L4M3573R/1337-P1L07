@@ -43,6 +43,7 @@ from openpilot.starpilot.longitudinal.experimental_release import ConditionalHan
 from openpilot.starpilot.longitudinal.force_stop import StopPlan
 from openpilot.starpilot.longitudinal.force_stop_braking import distance_target, eligible as distance_braking_eligible, kona_eligible
 from openpilot.starpilot.longitudinal.follow_jerk import FollowJerk
+from openpilot.starpilot.longitudinal.standing_gap import closer_gap_m
 from openpilot.starpilot.longitudinal.highlander_cruise import owner_for as highlander_cruise_owner
 from openpilot.starpilot.longitudinal.lead_takeoff import LeadTakeoff, project as project_takeoff
 from openpilot.starpilot.longitudinal.lead_behavior import adjust as adjust_lead_behavior
@@ -144,6 +145,7 @@ class LongitudinalPlanner:
   def __init__(self, CP, init_v=0.0, init_a=0.0, dt=DT_MDL, clock_ns: Callable[[], int] = time.monotonic_ns, *,
                developer_tuning=None, navigation_slowdown_percent: int = DEFAULT_SLOWDOWN_PERCENT, downhill_surplus_mps: float = 0.):
     self.CP = CP
+    self.closer_stopped_gap_m = closer_gap_m(CP)   # 1337: 3.5 m behind a standing lead on the Elantra
     tuning = developer_tuning or {}
     self.navigation_slowdown_percent = navigation_slowdown_percent
     self.downhill_surplus_mps = downhill_surplus_mps
@@ -347,6 +349,7 @@ class LongitudinalPlanner:
                     (self.last_profile.follow_seconds if self.last_profile is not None else None),
                     acceleration_max=acceleration_cap, faster_takeoffs=faster_takeoffs,
                     extra_stopped_gap_m=(selected_profiles.extra_stopped_gap_m if profile_eligible and selected_profiles is not None else 0.0),
+                    closer_stopped_gap_m=self.closer_stopped_gap_m,
                     stop_line_m=self.force_stop_plan.obstacle_m, modelV2=qualified_model_leads(sm, sample_now_ns, self.model_lead_history))
 
     # MPC has selected the actual follow time for this model cycle. Its solve

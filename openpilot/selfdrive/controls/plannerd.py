@@ -366,6 +366,15 @@ def starpilot_main():
   force_stop_owner = ForceStopRuntime(params) if CP.openpilotLongitudinalControl else None
   from openpilot.starpilot.diagnostics.features import ChangeLog, log_error
   force_stop_log = ChangeLog('force_stop', min_gap_s=1.0)     # decision log: why Force Stop is or is not stopping
+  # 1337 (2026-11-30): the Elantra stands 3.5 m behind a stopped car and rolls up when the queue moves
+  from openpilot.starpilot.longitudinal.queue_creep import QueueCreep, apply as apply_queue_creep
+  from openpilot.starpilot.conditional_mode.stop_release import ROLLING_RELEASE_NS
+  from openpilot.starpilot.longitudinal.standing_gap import STOCK_STAND_GAP_M, stand_gap_m
+  queue_stand_gap = stand_gap_m(CP)
+  queue_creep = QueueCreep() if CP.openpilotLongitudinalControl and queue_stand_gap < STOCK_STAND_GAP_M else None
+  queue_creep_log = ChangeLog('queue_creep', min_gap_s=0.5)
+  if force_stop_owner is not None:
+    force_stop_owner.policy.lead_stop_gap_m = queue_stand_gap
   from openpilot.starpilot.efficiency.experiment_host import ExperimentHost
   efficiency_host = ExperimentHost() if CP.openpilotLongitudinalControl else None   # self-learning fuel experiments
   from openpilot.starpilot.navigation.turn_speed import TurnSpeedHost
@@ -643,6 +652,22 @@ def starpilot_main():
                                     clock_pair[0] if clock_pair is not None else now_ns, current_start_ns,
                                     now_boot_ns=clock_pair[1] if clock_pair is not None else None,
                                     sample_skew_ns=clock_pair[2] if clock_pair is not None else 0)
+        if queue_creep is not None:
+          # 1337: roll up behind a queue car that moved forward while the stop is held (starpilot/longitudinal/queue_creep.py)
+          try:
+            creep_detector = (conditional_host.mode.projector.stop_detector
+                              if conditional_host is not None and conditional_host.mode.drive_id == current_start_ns else None)
+            creep_clock_ns = clock_pair[0] if clock_pair is not None else now_ns
+            if apply_queue_creep(queue_creep, sm, CP, longitudinal_planner, creep_detector, now_ns=now_ns, stand_gap=queue_stand_gap):
+              release_owner = getattr(conditional_host, 'stopped_lead_release', None)
+              if release_owner is not None:
+                release_owner.rolling_ok_until_ns = creep_clock_ns + ROLLING_RELEASE_NS
+            queue_creep_log.observe({'state': queue_creep.reason}, {
+              'lead_m': round(float(sm['radarState'].leadOne.dRel), 1), 'lead_mph': round(float(sm['radarState'].leadOne.vLead) * 2.237, 1),
+              'v_mph': round(float(sm['carState'].vEgo) * 2.237, 1)})
+          except Exception as e:
+            queue_creep.reset()
+            log_error('queue_creep', e)
         if traffic_owner is not None:
           traffic_profile_ready, traffic_profile_reason = traffic_profile_status(
             traffic_mode, profile_tuning, longitudinal_planner.last_profile,

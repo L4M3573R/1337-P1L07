@@ -6,6 +6,7 @@ from openpilot.selfdrive.controls.radard import get_RadarState_from_vision
 from openpilot.starpilot.model_geometry import STANDSTILL_RELEASE_SPEED_MPS
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.starpilot.conditional_mode.projection import _standstill_path_extent
+from openpilot.starpilot.longitudinal.standing_gap import STOCK_STAND_GAP_M, stand_gap_m
 from openpilot.starpilot.conditional_mode.stop import FROZEN_RAW_STOP_DISTANCE_M, STOP_MODEL_RELEASE_MARGIN_M
 
 SOURCES = ('carState', 'carControl', 'controlsState', 'selfdriveState', 'radarState', 'modelV2')
@@ -21,6 +22,8 @@ LEAD_EXTENT_MARGIN_M = STOP_MODEL_RELEASE_MARGIN_M
 MIN_TURN_PATH_M = 45.0
 MIN_TURN_FORWARD_M = 36.0
 MIN_TURN_LEAD_GAP_M = 4.0
+ROLLING_RELEASE_MAX_MPS = 2.0
+ROLLING_RELEASE_NS = 2_000_000_000
 
 
 def _supported(cp):
@@ -36,6 +39,7 @@ def owner_for(cp):
 
 class StoppedLeadRelease:
   def __init__(self):
+    self.rolling_ok_until_ns = 0   # 1337: set while the car rolls up behind a queue car (queue_creep.py)
     self.reset()
 
   def reset(self):
@@ -53,8 +57,10 @@ class StoppedLeadRelease:
                   now_ns - int(sm.recv_time[name] * 1e9) <= MAX_AGE_NS for name in SOURCES) or
           not car.canValid or car.canTimeout or car.vehicleSensorsInvalid or car.accFaulted or
           car.doorOpen or car.seatbeltUnlatched or car.regenBraking or
-          not car.standstill or car.vEgoRaw != 0. or car.gearShifter != structs.CarState.GearShifter.drive or
-          not math.isfinite(car.vEgo) or abs(car.vEgo) > STANDSTILL_RELEASE_SPEED_MPS or
+          car.gearShifter != structs.CarState.GearShifter.drive or not math.isfinite(car.vEgo) or
+          # 1337: a lead that leaves while we roll up behind it releases too, without stopping first
+          (not (type(self.rolling_ok_until_ns) is int and now_ns <= self.rolling_ok_until_ns and 0. <= car.vEgo <= ROLLING_RELEASE_MAX_MPS) and
+           (not car.standstill or car.vEgoRaw != 0. or abs(car.vEgo) > STANDSTILL_RELEASE_SPEED_MPS)) or
           car.gasPressed or car.brakePressed or not control.enabled or not control.longActive or
           not sm['selfdriveState'].enabled or sm['controlsState'].forceDecel or
           planner.mpc.solution_status != 0 or type(planner.output_should_stop) is not bool or
@@ -73,7 +79,9 @@ class StoppedLeadRelease:
           turning = (turn_displacement * (-1 if car.leftBlinker else 1) >= 3. and
                      sum(math.hypot(b - a, d - c) for a, b, c, d in zip(x, x[1:], y, y[1:], strict=False)) >= MIN_TURN_PATH_M)
       leads = [(slot, lead) for slot, lead in enumerate((sm['radarState'].leadOne, sm['radarState'].leadTwo)) if lead.present]
-      minimum_gap = MIN_TURN_LEAD_GAP_M if turning else LEAD_MIN_DISTANCE_M
+      # 1337: a car that stands closer (standing_gap.py) must not wait for the stock 6.3 m before it may follow
+      standing = LEAD_MIN_DISTANCE_M - STOCK_STAND_GAP_M + stand_gap_m(cp)
+      minimum_gap = min(MIN_TURN_LEAD_GAP_M, standing) if turning else standing
       if not leads or any(lead.radar and lead.radarTrackId < 0 or not all(math.isfinite(v) for v in
           (lead.dRel, lead.vLead, lead.aLeadK, lead.yRel, lead.modelProb)) or
           not minimum_gap <= lead.dRel <= LEAD_MAX_DISTANCE_M or lead.vLead < .6 or lead.aLeadK < -.15 or

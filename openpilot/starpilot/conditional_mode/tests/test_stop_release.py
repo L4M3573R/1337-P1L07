@@ -168,9 +168,11 @@ def test_niro_actual_cem_hold_releases_only_after_native_go(monkeypatch, vision)
     case.doCleanups()
 
 
-def _release_results(mutate, *, vision=False):
-  cp = CarParams(openpilotLongitudinalControl=True, carFingerprint='HYUNDAI_ELANTRA_HEV_2024')
+def _release_results(mutate, *, vision=False, fingerprint='HYUNDAI_ELANTRA_HEV_2024', rolling=False):
+  cp = CarParams(openpilotLongitudinalControl=True, carFingerprint=fingerprint)
   owner = StoppedLeadRelease()
+  if rolling:
+    owner.rolling_ok_until_ns = green.MONO + 10_000_000_000
   detector = SimpleNamespace(committed=True, standstill_committed=True, standstill_reason='light', commit_distance_m=0.)
   planner = SimpleNamespace(mpc=SimpleNamespace(solution_status=0), output_should_stop=False, output_a_target=.5,
                             force_stop_plan=SimpleNamespace(forcing=False, should_stop=False))
@@ -296,3 +298,43 @@ def test_shorter_turn_path_can_release_only_with_matching_lead_and_no_stop(case)
     results.append(owner.sample(sm, cp, planner, detector, now_ns=now, drive_id=green.MONO-1_000_000_000))
   assert not any(results[:10])
   assert results[10:] == [case in ('matched-turn', 'duplicate', 'prefix-noise')] * 3
+
+
+def _leads_at(distance):
+  def move(sm):
+    _scale_path(sm, 30.)
+    for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo):
+      if lead.present:
+        lead.dRel = distance
+  return move
+
+
+@pytest.mark.parametrize('fingerprint,distance,released', [
+  ('HYUNDAI_ELANTRA_HEV_2024', 4.5, True), ('HYUNDAI_ELANTRA_HEV_2024', 3.5, False),
+  ('HYUNDAI_SONATA', 4.5, False), ('HYUNDAI_SONATA', 6.5, True)])
+def test_1337_the_closer_standing_elantra_may_follow_a_departing_lead_from_its_own_gap(fingerprint, distance, released):
+  # the Elantra stands 3.5 m back (standing_gap.py): waiting for the stock 6.3 m would cost it 2.8 m of lead travel
+  results = _release_results(_leads_at(distance), fingerprint=fingerprint)
+  assert (not any(results[:10]) and all(results[10:])) if released else not any(results)
+
+
+@pytest.mark.parametrize('rolling,released', [(False, False), (True, True)])
+def test_1337_a_lead_that_leaves_while_we_roll_up_behind_it_releases_without_stopping_first(rolling, released):
+  def creeping(sm):
+    _leads_at(8.)(sm)
+    car = sm['carState']
+    car.vEgo = car.vEgoRaw = .8
+    car.standstill = False
+  results = _release_results(creeping, rolling=rolling)
+  assert (not any(results[:10]) and all(results[10:])) if released else not any(results)
+
+
+def test_1337_rolling_release_is_bounded_in_speed_and_time():
+  def fast(sm):
+    _leads_at(8.)(sm)
+    car = sm['carState']
+    car.vEgo = car.vEgoRaw = 2.5
+    car.standstill = False
+  assert not any(_release_results(fast, rolling=True))
+  owner = StoppedLeadRelease()
+  assert owner.rolling_ok_until_ns == 0

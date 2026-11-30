@@ -11,6 +11,7 @@ from openpilot.starpilot.longitudinal.lead_takeoff_preferences import MAX_ACCEL 
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
 # WARNING: imports outside of constants will not trigger a rebuild
+from openpilot.starpilot.longitudinal.standing_gap import obstacle_shift
 from openpilot.selfdrive.modeld.constants import index_function, ModelConstants
 from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU, RADAR_TO_CAMERA
 
@@ -568,7 +569,7 @@ class LongitudinalMpc:
 
   def update(self, radarstate, personality=log.LongitudinalPersonality.standard,
              *, follow_seconds: float | None = None, acceleration_max: float | None = None, stop_line_m: float | None = None, faster_takeoffs: bool = False,
-             modelV2=None, extra_stopped_gap_m: float = 0.0):
+             modelV2=None, extra_stopped_gap_m: float = 0.0, closer_stopped_gap_m: float = 0.0):
     t_follow = get_T_FOLLOW(personality)
     if follow_seconds is not None and math.isfinite(follow_seconds) and 0.5 <= follow_seconds <= 3.0:
       t_follow = follow_seconds
@@ -591,6 +592,13 @@ class LongitudinalMpc:
         lead_0_obstacle -= extra_stopped_gap_m * np.clip(1.0 - lead_xv_0[:, 1] / 5.0, 0.0, 1.0)
       if radarstate.leadTwo.present:
         lead_1_obstacle -= extra_stopped_gap_m * np.clip(1.0 - lead_xv_1[:, 1] / 5.0, 0.0, 1.0)
+
+    if type(closer_stopped_gap_m) in (int, float) and math.isfinite(closer_stopped_gap_m) and 0.0 < closer_stopped_gap_m <= 3.0:
+      # 1337 (starpilot/longitudinal/standing_gap.py): stand closer behind a slow or stopped lead. Target only.
+      if radarstate.leadOne.present:
+        lead_0_obstacle += obstacle_shift(closer_stopped_gap_m, lead_xv_0[:, 1])
+      if radarstate.leadTwo.present:
+        lead_1_obstacle += obstacle_shift(closer_stopped_gap_m, lead_xv_1[:, 1])
 
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
     self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]

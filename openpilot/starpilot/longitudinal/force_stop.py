@@ -112,6 +112,7 @@ class StopPlan:
 
 class ForceStop:
   def __init__(self):
+    self.lead_stop_gap_m = LEAD_STOP_GAP_M   # 1337: the Elantra stands closer (standing_gap.py)
     self.reset()
 
   def reset(self):
@@ -398,7 +399,7 @@ class ForceStop:
           self.distance = self.distance_cap = horizon
         if (self.from_light and not self.sign_confirmed and self.queue_line is None and available and
             frame.lead_present and frame.lead_speed_mps < LEAD_STOPPED_MPS and math.isfinite(frame.lead_distance_m)):
-          lead_stop = frame.lead_distance_m - LEAD_STOP_GAP_M
+          lead_stop = frame.lead_distance_m - self.lead_stop_gap_m
           if self.distance < lead_stop <= horizon + LEAD_MODEL_AGREE_M:
             self.distance = lead_stop
         terminal_distance = self.distance
