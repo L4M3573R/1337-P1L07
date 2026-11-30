@@ -1,29 +1,35 @@
 """1337: roll up behind a queue car that moved forward while we are held at a stop (2026-11-30).
 
-At a red light the stop is held by the driving model or the committed light stop, not by the follow planner, so when
-the car ahead rolls forward and stops again we stayed put and the gap grew (29 ft standing gap in drive 000000fc).
-The driver: "people move forward and we don't, leaving massive gaps".
+At a red light the stop is held by the driving model, the committed light stop or Force Stop ("Enhanced Stop"), not
+by the follow planner, so when the car ahead rolls forward and stops again we stayed put and the gap grew. The
+driver: "people move forward and we don't, leaving massive gaps". Bookmarked 2026-11-30 12:39:57 (drive 00000103
+seg 7): stopped 8.6 m behind the lead, the lead moved up 9.8 m at up to 3.4 m/s and stopped, we sat 18.4 m back.
 
-While a stop is held and a radar car that the camera agrees on stands or rolls slowly straight ahead, this lets the
-car roll up to the standing gap behind it and stop again. It never passes the lead, so it cannot enter an
-intersection the lead has not entered; it does not release the stop (the light stays the light's business, and a
-lead that pulls away for good is the departure release's, conditional_mode/stop_release.py).
+While a stop is held and a radar car that the camera agrees on is ahead, this lets the car roll up to the standing
+gap behind the place where that car last STOOD. A lead that is moving does not pull us along: only its next resting
+place does. So from behind a car waiting at the line we do not move while it leaves (that is the departure
+release's decision, conditional_mode/stop_release.py), and we never pass the lead or release the light.
 
-Not covered, on purpose: Force Stop and stop signs (their stop point is a line, not a car), a vision-only lead,
-a lead more than a lane-half to the side (a car turning out of the lane), a lead doing more than 3 mph.
+Limits: a lead that comes to rest more than HOP_MAX_M past its last resting place is not followed for the rest of
+this stop (from a standing start that far usually means into the intersection); stop signs and manual Force Stops
+are left alone (their stop point is a line); the driver's pedals end it at once.
+
+The radar's sideways position is not used as a gate beyond a loose bound: in the recording it read 0.9 to 1.8 m and
+jumped to -1.0 m for a car straight ahead. The camera match (modelProb) is what says the car is in our path.
 """
 import math
 from dataclasses import dataclass
 
-START_OVER_M = 1.0         # start once the lead is this much past the standing gap (3 ft)
+START_OVER_M = 1.0         # start once the resting lead is this much past the standing gap (3 ft)
 DONE_OVER_M = 0.3          # arrived: the hold takes over again
-MAX_LEAD_M = 15.0          # a car this far ahead is not the queue in front of us anymore
-MAX_LEAD_MPS = 1.5         # faster than this the lead is leaving, not creeping
-MAX_LATERAL_M = 1.0
+REST_MPS = 0.3             # the lead stands
+MAX_LEAD_M = 25.0          # a car resting further ahead than this is not the queue in front of us
+HOP_MAX_M = 12.0           # one move of the lead, rest to rest, that we still follow (40 ft)
+MAX_LATERAL_M = 2.5        # loose sanity bound only, see above
 MIN_PROB = 0.95            # the camera's lead matches this radar track
-MAX_SPEED_MPS = 1.2        # 2.7 mph
-MAX_EGO_MPS = 2.0
-GAIN = 0.5                 # target speed per meter still to go
+MAX_SPEED_MPS = 2.0        # 4.5 mph
+MAX_EGO_MPS = 3.0
+GAIN = 0.4                 # target speed per meter still to go
 ACCEL_MAX = 0.5
 DECEL_MAX = -1.0
 DWELL_NS = 500_000_000     # the opening must last this long before we move
@@ -55,11 +61,15 @@ class QueueCreep:
   def reset(self):
     self.active = False
     self.since_ns = self.last_ns = 0
+    self.rest_m = None         # meters from us to where the lead last stood
+    self.refused = False       # the lead jumped too far: not followed until this stop ends
     self.reason = 'idle'
 
-  def _stop(self, reason):
+  def _stop(self, reason, *, forget=False):
     self.active = False
     self.since_ns = 0
+    if forget:
+      self.rest_m, self.refused = None, False
     self.reason = reason
     return None
 
@@ -67,26 +77,34 @@ class QueueCreep:
     """The acceleration to roll up with, or None: the hold stays as it is."""
     values = (f.v_ego, f.lead_prob, f.lead_m, f.lead_mps, f.lead_lateral_m, f.stand_gap_m)
     if type(f.now_ns) is not int or not all(type(v) in (int, float) and math.isfinite(v) for v in values):
-      return self._stop('bad input')
-    fresh = 0 < f.now_ns - self.last_ns <= MAX_GAP_NS
+      return self._stop('bad input', forget=True)
+    dt_ns = f.now_ns - self.last_ns
     self.last_ns = f.now_ns
-    if not fresh:
-      self.active, self.since_ns = False, 0
+    if not 0 < dt_ns <= MAX_GAP_NS:
+      self._stop('stale', forget=True)
+      dt_ns = 0
     if not f.hold:
-      return self._stop('no hold')
+      return self._stop('no hold', forget=True)
     if not f.engaged or f.pedal or not f.drive_gear:
-      return self._stop('driver or not engaged')
+      return self._stop('driver or not engaged', forget=True)
     if not 0.0 <= f.v_ego <= MAX_EGO_MPS:
-      return self._stop('moving')
-    if not (f.lead_present and f.lead_radar and f.lead_prob >= MIN_PROB):
-      return self._stop('no confirmed radar lead')
-    if abs(f.lead_lateral_m) > MAX_LATERAL_M:
-      return self._stop('lead off to the side')
-    if not -0.2 <= f.lead_mps <= MAX_LEAD_MPS:
-      return self._stop('lead leaving or backing up')
-    if f.lead_m > MAX_LEAD_M:
-      return self._stop('lead far')
-    over = f.lead_m - f.stand_gap_m
+      return self._stop('moving', forget=True)
+    if not (f.lead_present and f.lead_radar and f.lead_prob >= MIN_PROB) or abs(f.lead_lateral_m) > MAX_LATERAL_M:
+      return self._stop('no confirmed radar lead', forget=True)
+    if f.lead_mps < -REST_MPS:
+      return self._stop('lead backing up')
+    if self.rest_m is not None:
+      self.rest_m -= f.v_ego * dt_ns * 1e-9          # we moved toward it
+    if abs(f.lead_mps) < REST_MPS:                   # the lead stands: this is where it rests now
+      if f.lead_m > MAX_LEAD_M or (self.rest_m is not None and f.lead_m - self.rest_m > HOP_MAX_M):
+        self.refused = True
+      elif not self.refused:
+        self.rest_m = f.lead_m
+    if self.refused:
+      return self._stop('lead moved too far to follow')
+    if self.rest_m is None:
+      return self._stop('lead has not stood yet')
+    over = min(self.rest_m, f.lead_m) - f.stand_gap_m
     if not self.active:
       if not f.standstill or over < START_OVER_M:
         return self._stop('at the standing gap' if f.standstill else 'moving')
@@ -103,16 +121,16 @@ class QueueCreep:
     return max(DECEL_MAX, min(ACCEL_MAX, target - f.v_ego))
 
 
-def frame_from(sm, cp, planner, detector, *, now_ns: int, stand_gap: float) -> Frame | None:
+def frame_from(sm, cp, planner, detector, *, now_ns: int, stand_gap: float, force_stop=None) -> Frame | None:
   """The live inputs; None when anything needed is missing."""
   try:
     from opendbc.car import structs
     car, control, state, lead = sm['carState'], sm['carControl'], sm['selfdriveState'], sm['radarState'].leadOne
-    plan = getattr(planner, 'force_stop_plan', None)
-    forced = plan is not None and (plan.forcing or plan.should_stop)
-    sign = detector is not None and getattr(detector, 'standstill_reason', None) == 'sign'
+    # a stop sign or a manual Force Stop holds at a line, not behind a car: never rolled past
+    line_hold = any(getattr(owner, 'standstill_reason', None) in ('sign', 'manual') or getattr(owner, 'sign_confirmed', False)
+                    for owner in (detector, force_stop) if owner is not None)
     return Frame(
-      now_ns=now_ns, hold=bool(planner.output_should_stop is True and not forced and not sign),
+      now_ns=now_ns, hold=bool(planner.output_should_stop is True and not line_hold),
       v_ego=float(car.vEgo), standstill=bool(car.standstill),
       drive_gear=car.gearShifter == structs.CarState.GearShifter.drive,
       pedal=bool(car.gasPressed or car.brakePressed),
@@ -124,9 +142,9 @@ def frame_from(sm, cp, planner, detector, *, now_ns: int, stand_gap: float) -> F
     return None
 
 
-def apply(owner: QueueCreep, sm, cp, planner, detector, *, now_ns: int, stand_gap: float) -> bool:
+def apply(owner: QueueCreep, sm, cp, planner, detector, *, now_ns: int, stand_gap: float, force_stop=None) -> bool:
   """After the stop hold: let the car roll up behind a queue car. True while it does."""
-  frame = frame_from(sm, cp, planner, detector, now_ns=now_ns, stand_gap=stand_gap)
+  frame = frame_from(sm, cp, planner, detector, now_ns=now_ns, stand_gap=stand_gap, force_stop=force_stop)
   if frame is None:
     owner.reset()
     return False

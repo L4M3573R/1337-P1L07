@@ -1,13 +1,17 @@
 """Rolling up behind a queue car that moved forward while a stop is held, and the closer standing gap (2026-11-30)."""
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 
 from openpilot.starpilot.longitudinal import standing_gap
-from openpilot.starpilot.longitudinal.queue_creep import DONE_OVER_M, MAX_SPEED_MPS, Frame, QueueCreep
+from openpilot.starpilot.longitudinal.queue_creep import DONE_OVER_M, HOP_MAX_M, MAX_SPEED_MPS, Frame, QueueCreep, apply
 
+STEP = 0.05
 STEP_NS = 50_000_000
 GAP = standing_gap.STAND_GAP_M
+RECORDED = Path(__file__).parent / 'data' / 'queue_hop_00000103_7.json'
 
 
 def frame(i, **kw):
@@ -19,15 +23,25 @@ def frame(i, **kw):
 
 
 def simulate(lead_at, seconds, **kw):
-  """A simple car: speed follows the commanded acceleration, a held stop brakes at 1 m/s2. lead_at(t) -> (m ahead of our start, m/s)."""
+  """A simple car: speed follows the commanded acceleration, a held stop brakes at 1 m/s2.
+  lead_at(t) -> (meters ahead of where we first stood, m/s[, sideways m])."""
   creep, x, v, trace = QueueCreep(), 0.0, 0.0, []
-  for i in range(int(seconds / 0.05)):
-    lead_x, lead_v = lead_at(i * 0.05)
-    a = creep.update(frame(i, v_ego=v, standstill=v < 0.01, lead_m=lead_x - x, lead_mps=lead_v, **kw))
-    v = max(0.0, v + (a if a is not None else -1.0) * 0.05)
-    x += v * 0.05
-    trace.append((i * 0.05, lead_x - x, v, a))
-  return trace
+  for i in range(int(seconds / STEP)):
+    lead_x, lead_v, *side = lead_at(i * STEP)
+    a = creep.update(frame(i, v_ego=v, standstill=v < 0.01, lead_m=lead_x - x, lead_mps=lead_v,
+                           lead_lateral_m=side[0] if side else 0.0, **kw))
+    v = max(0.0, v + (a if a is not None else -1.0) * STEP)
+    x += v * STEP
+    trace.append((i * STEP, lead_x - x, v, a, x))
+  return trace, creep
+
+
+def hop(start, length, at=1.0, speed=1.0):
+  """A lead standing `start` ahead that moves `length` forward from t=`at` and stands again."""
+  def lead(t):
+    moved = min(length, max(0.0, (t - at) * speed))
+    return start + moved, speed if 0.0 < moved < length else 0.0
+  return lead
 
 
 def test_only_the_elantra_stands_closer_and_cruise_following_is_untouched():
@@ -48,13 +62,48 @@ def test_standing_at_the_gap_does_nothing():
   assert creep.reason == 'at the standing gap'
 
 
+def test_the_bookmarked_stop_we_close_the_first_gap_then_follow_the_lead_to_its_new_resting_place():
+  # drive 00000103 seg 7, 2026-11-30 12:39:50: the car sat 8.6 m back while the lead moved up 9.8 m and stopped (18.4 m gap)
+  rows = json.loads(RECORDED.read_text())
+  def lead(t):
+    row = rows[min(int(t / STEP), len(rows) - 1)]
+    return row[1], row[2] if t < rows[-1][0] else 0.0, row[3]
+  trace, creep = simulate(lead, 30)
+  assert trace[-1][2] == 0.0 and GAP - 0.2 <= trace[-1][1] <= GAP + DONE_OVER_M + 0.05   # standing 3.5 m behind it
+  assert trace[-1][4] > 14.0                                                             # we moved up 14+ m instead of 0
+  assert min(gap for _, gap, *_ in trace) >= GAP - 0.2 and max(v for _, _, v, *_ in trace) <= MAX_SPEED_MPS + 1e-6
+  first_move = next(t for t, _, v, *_ in trace if v > 0.05)
+  assert first_move < 1.5                                   # the 8.6 m first gap is closed without waiting for the lead
+  at_seven = next(row for row in trace if row[0] >= 7.0)
+  assert at_seven[1] < 15.0                                 # recorded: 18.4 m at the moment the driver took over
+
+
 def test_lead_rolls_forward_two_meters_and_we_roll_up_behind_it():
-  trace = simulate(lambda t: (GAP + min(2.0, max(0.0, t - 1.0)), 1.0 if 1.0 <= t < 3.0 else 0.0), 20)
-  assert max(v for _, _, v, _ in trace) <= MAX_SPEED_MPS + 1e-6
-  assert trace[-1][2] == 0.0 and GAP - 0.2 <= trace[-1][1] <= GAP + DONE_OVER_M + 0.05   # stopped at the standing gap
-  assert min(gap for _, gap, _, _ in trace) >= GAP - 0.2                                 # never closer than that
-  started = next(t for t, _, v, _ in trace if v > 0.05)
-  assert 1.0 < started < 3.5                                                             # while the lead is still moving up
+  trace, _ = simulate(hop(GAP, 2.0), 20)
+  assert trace[-1][2] == 0.0 and GAP - 0.2 <= trace[-1][1] <= GAP + DONE_OVER_M + 0.05
+  assert min(gap for _, gap, *_ in trace) >= GAP - 0.2
+  started = next(t for t, _, v, *_ in trace if v > 0.05)
+  assert started >= 3.0                                     # only once the lead stands again: a moving lead does not pull us
+
+
+def test_a_lead_that_drives_away_from_the_line_does_not_pull_us_forward():
+  # standing at the gap behind the first car: it leaves (right on red, or a green the hold has not released yet)
+  trace, creep = simulate(lambda t: (GAP + max(0.0, t - 1.0) ** 2, 2.0 * max(0.0, t - 1.0)), 8)
+  assert all(v == 0.0 for _, _, v, *_ in trace) and trace[-1][4] == 0.0
+  # and the same from a larger first gap: we close up to where it stood, not further
+  trace, _ = simulate(lambda t: (GAP + 4.0 + max(0.0, t - 3.0) ** 2, 2.0 * max(0.0, t - 3.0)), 20)
+  assert 3.4 <= trace[-1][4] <= 4.0 + 0.2 and trace[-1][2] == 0.0
+
+
+def test_a_lead_that_jumps_too_far_is_not_followed_for_the_rest_of_the_stop():
+  trace, creep = simulate(hop(GAP, HOP_MAX_M + 2.0, speed=4.0), 20)
+  assert trace[-1][4] == 0.0 and creep.reason == 'lead moved too far to follow' and creep.refused
+  # a later short move of that lead is not followed either
+  far = hop(GAP, HOP_MAX_M + 2.0, speed=4.0)
+  trace, creep = simulate(lambda t: far(t) if t < 10 else (far(10)[0] + min(2.0, t - 10), 1.0 if t < 12 else 0.0), 25)
+  assert trace[-1][4] == 0.0
+  # a new stop (the hold ended) starts fresh
+  assert creep.update(frame(10_000, hold=False)) is None and creep.refused is False
 
 
 def test_a_half_second_blip_does_not_move_the_car():
@@ -63,30 +112,27 @@ def test_a_half_second_blip_does_not_move_the_car():
   assert all(a is None for a in out)
 
 
-def test_lead_stopping_again_short_brings_us_to_rest_behind_it():
-  # the lead moves 3 m, then backs off to 1.5 m ahead of where it stood (a correction): we still end behind the gap
-  trace = simulate(lambda t: (GAP + (3.0 if 1.0 <= t < 4.0 else 1.5 if t >= 4.0 else 0.0), 0.0), 20)
+def test_lead_coming_back_toward_us_brings_us_to_rest_behind_it():
+  trace, _ = simulate(lambda t: (GAP + (3.0 if 1.0 <= t < 4.0 else 1.5 if t >= 4.0 else 0.0), 0.0), 20)
   assert trace[-1][2] == 0.0 and trace[-1][1] >= GAP - 0.5
 
 
-def test_not_for_a_leaving_lead_a_side_lead_a_vision_lead_or_the_driver():
-  for kw, reason in ((dict(lead_mps=2.0), 'lead leaving or backing up'), (dict(lead_lateral_m=1.3), 'lead off to the side'),
-                     (dict(lead_radar=False), 'no confirmed radar lead'), (dict(lead_prob=0.8), 'no confirmed radar lead'),
+def test_not_for_a_vision_lead_an_unsure_lead_the_driver_or_without_a_hold():
+  for kw, reason in ((dict(lead_radar=False), 'no confirmed radar lead'), (dict(lead_prob=0.8), 'no confirmed radar lead'),
+                     (dict(lead_lateral_m=3.0), 'no confirmed radar lead'), (dict(lead_present=False), 'no confirmed radar lead'),
                      (dict(pedal=True), 'driver or not engaged'), (dict(hold=False), 'no hold'),
-                     (dict(lead_m=20.0), 'lead far'), (dict(lead_present=False), 'no confirmed radar lead'),
-                     (dict(drive_gear=False), 'driver or not engaged')):
+                     (dict(drive_gear=False), 'driver or not engaged'), (dict(engaged=False), 'driver or not engaged'),
+                     (dict(lead_m=30.0), 'lead moved too far to follow')):
     creep = QueueCreep()
     assert all(creep.update(frame(i, lead_m=kw.get('lead_m', GAP + 3.0), **{k: v for k, v in kw.items() if k != 'lead_m'})) is None
                for i in range(40)), kw
     assert creep.reason == reason
 
 
-def test_lead_pulling_away_mid_roll_hands_back_to_the_hold_at_once():
-  creep = QueueCreep()
-  out = [creep.update(frame(i, lead_m=GAP + 3.0, v_ego=0.0 if i < 12 else 0.6, standstill=i < 12,
-                            lead_mps=0.5 if i < 30 else 3.0)) for i in range(40)]
-  assert out[20] is not None and out[20] > 0 and all(a is None for a in out[30:])
-  assert creep.active is False
+def test_the_radar_side_jump_seen_in_the_recording_does_not_stop_a_roll_up():
+  # recorded: +0.9 .. +1.8 m, then -1.0 m, for a car straight ahead
+  trace, _ = simulate(lambda t: (GAP + 4.0, 0.0, 1.8 if t < 3 else -1.0), 15)
+  assert trace[-1][4] > 3.4
 
 
 def test_stale_samples_start_over_and_bad_numbers_are_refused():
@@ -98,7 +144,7 @@ def test_stale_samples_start_over_and_bad_numbers_are_refused():
   assert QueueCreep().update(frame(0, lead_m=float('nan'))) is None
 
 
-def live(i, *, lead_m, should_stop=True, forcing=False, reason='light', v=0.0):
+def live(i, *, lead_m, should_stop=True, reason='light', force_reason='unclassified', sign_confirmed=False, v=0.0):
   from opendbc.car import structs
   car = SimpleNamespace(vEgo=v, standstill=v < 0.01, gearShifter=structs.CarState.GearShifter.drive, gasPressed=False,
                         brakePressed=False, canValid=True, canTimeout=False, doorOpen=False, seatbeltUnlatched=False, accFaulted=False)
@@ -106,18 +152,19 @@ def live(i, *, lead_m, should_stop=True, forcing=False, reason='light', v=0.0):
   sm = {'carState': car, 'carControl': SimpleNamespace(enabled=True, longActive=True),
         'selfdriveState': SimpleNamespace(enabled=True), 'radarState': SimpleNamespace(leadOne=lead)}
   planner = SimpleNamespace(output_should_stop=should_stop, output_a_target=-0.5,
-                            force_stop_plan=SimpleNamespace(forcing=forcing, should_stop=forcing))
-  return sm, planner, SimpleNamespace(standstill_reason=reason), 1_000_000_000 + i * STEP_NS
+                            force_stop_plan=SimpleNamespace(forcing=True, should_stop=True))
+  force_stop = SimpleNamespace(standstill_reason=force_reason, sign_confirmed=sign_confirmed)
+  return sm, planner, SimpleNamespace(standstill_reason=reason), force_stop, 1_000_000_000 + i * STEP_NS
 
 
-def test_the_planner_hook_overrides_a_held_stop_only_for_a_queue_car_and_never_force_stop_or_a_sign():
-  from openpilot.starpilot.longitudinal.queue_creep import apply
-  cases = ((dict(), True), (dict(forcing=True), False), (dict(reason='sign'), False), (dict(should_stop=False), False))
+def test_the_planner_hook_rolls_up_under_a_light_hold_and_an_enhanced_stop_but_never_at_a_sign_or_a_manual_hold():
+  cases = ((dict(), True), (dict(force_reason=None), True), (dict(force_reason='sign'), False), (dict(sign_confirmed=True), False),
+           (dict(force_reason='manual'), False), (dict(reason='sign'), False), (dict(should_stop=False), False))
   for kw, rolls in cases:
     creep, rolled = QueueCreep(), False
     for i in range(20):
-      sm, planner, detector, now = live(i, lead_m=GAP + 2.5, **kw)
-      if apply(creep, sm, None, planner, detector, now_ns=now, stand_gap=GAP):
+      sm, planner, detector, force_stop, now = live(i, lead_m=GAP + 2.5, **kw)
+      if apply(creep, sm, None, planner, detector, now_ns=now, stand_gap=GAP, force_stop=force_stop):
         rolled = True
         assert planner.output_should_stop is False and 0 < planner.output_a_target <= 0.5
       elif kw.get('should_stop', True):
@@ -125,6 +172,7 @@ def test_the_planner_hook_overrides_a_held_stop_only_for_a_queue_car_and_never_f
     assert rolled is rolls, kw
   # a message that is missing a field changes nothing
   creep = QueueCreep()
-  sm, planner, detector, now = live(0, lead_m=GAP + 2.5)
+  sm, planner, detector, force_stop, now = live(0, lead_m=GAP + 2.5)
   del sm['radarState']
-  assert apply(creep, sm, None, planner, detector, now_ns=now, stand_gap=GAP) is False and planner.output_should_stop is True
+  assert apply(creep, sm, None, planner, detector, now_ns=now, stand_gap=GAP, force_stop=force_stop) is False
+  assert planner.output_should_stop is True

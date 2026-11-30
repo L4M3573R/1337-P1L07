@@ -658,7 +658,8 @@ def starpilot_main():
             creep_detector = (conditional_host.mode.projector.stop_detector
                               if conditional_host is not None and conditional_host.mode.drive_id == current_start_ns else None)
             creep_clock_ns = clock_pair[0] if clock_pair is not None else now_ns
-            if apply_queue_creep(queue_creep, sm, CP, longitudinal_planner, creep_detector, now_ns=now_ns, stand_gap=queue_stand_gap):
+            if apply_queue_creep(queue_creep, sm, CP, longitudinal_planner, creep_detector, now_ns=now_ns, stand_gap=queue_stand_gap,
+                                 force_stop=force_stop_owner.policy if force_stop_owner is not None else None):
               release_owner = getattr(conditional_host, 'stopped_lead_release', None)
               if release_owner is not None:
                 release_owner.rolling_ok_until_ns = creep_clock_ns + ROLLING_RELEASE_NS
