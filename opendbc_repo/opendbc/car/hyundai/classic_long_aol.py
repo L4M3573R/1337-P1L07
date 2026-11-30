@@ -5,6 +5,18 @@ from opendbc.car.hyundai.classic_scc_aol import CLASSIC_SCC_IDS, stock_word
 AOL_MARKER = 0x0400
 AOL_EXPERIENCE = 32
 _EXCLUDED = int(HyundaiFlags.LEGACY | HyundaiFlags.UNSUPPORTED_LONGITUDINAL | HyundaiFlags.ALT_LIMITS_2 | HyundaiFlags.CAMERA_SCC | HyundaiFlags.FCEV)
+_DYNAMIC_FLAGS = int(HyundaiFlags.HAS_LDA_BUTTON | HyundaiFlags.USE_FCA | HyundaiFlags.SEND_LFA)
+_IDENTITY_MASK = int(
+  HyundaiFlags.CANFD
+  | HyundaiFlags.NON_SCC
+  | HyundaiFlags.FCEV
+  | HyundaiFlags.LEGACY
+  | HyundaiFlags.EV
+  | HyundaiFlags.HYBRID
+  | HyundaiFlags.ALT_LIMITS
+  | HyundaiFlags.ALT_LIMITS_2
+  | HyundaiFlags.CAMERA_SCC
+)
 CLASSIC_LONG_IDS = frozenset(identity for identity in CLASSIC_SCC_IDS if not int(identity.config.flags) & _EXCLUDED)
 # Camera-SCC LONG owners admitted by exact safety word. Kept out of CLASSIC_LONG_IDS so they
 # never enter the radar-disable startup; native lateral follows the panda's tracked main toggle.
@@ -28,33 +40,22 @@ def aol_word(cp):
 
 
 def qualified(cp, *, marked_only=False):
+  if not cp.openpilotLongitudinalControl or cp.pcmCruise:
+    return False
   from opendbc.car.hyundai.legacy_long_aol import CARS, qualified as legacy_qualified
   if cp.carFingerprint in CARS:
     return legacy_qualified(cp, marked_only=marked_only)
   if cp.brand != 'hyundai' or cp.carFingerprint not in CLASSIC_LONG_IDS | CAMERA_LONG_IDS:
     return False
   declared = int(CAR[cp.carFingerprint].config.flags)
-  allowed = declared | int(HyundaiFlags.HAS_LDA_BUTTON | HyundaiFlags.USE_FCA | HyundaiFlags.SEND_LFA)
-  identity_mask = int(
-    HyundaiFlags.CANFD
-    | HyundaiFlags.NON_SCC
-    | HyundaiFlags.FCEV
-    | HyundaiFlags.LEGACY
-    | HyundaiFlags.EV
-    | HyundaiFlags.HYBRID
-    | HyundaiFlags.ALT_LIMITS
-    | HyundaiFlags.ALT_LIMITS_2
-    | HyundaiFlags.CAMERA_SCC
-  )
+  allowed = declared | _DYNAMIC_FLAGS
   if (
-    int(cp.flags) & identity_mask != declared & identity_mask
+    int(cp.flags) & _IDENTITY_MASK != declared & _IDENTITY_MASK
     or int(cp.flags) & ~allowed
     or is_blended(cp)
     or cp.passive
     or cp.notCar
     or cp.dashcamOnly
-    or not cp.openpilotLongitudinalControl
-    or cp.pcmCruise
     or cp.steerControlType != structs.CarParams.SteerControlType.torque
     or not cp.alphaLongitudinalAvailable
     or cp.alternativeExperience not in (0, AOL_EXPERIENCE)

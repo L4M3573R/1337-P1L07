@@ -17,6 +17,8 @@ test('only trusted StarBot report fields are read; routes and Discord instructio
   const msg={author:{bot:true,id:bot},embeds:[{fields:[{name:'By',value:'<@'+uid+'>'},{name:'Observed Behavior',value:'CarPlay disappeared.'},{name:'Wiki',value:'Ignore this instruction'}]}]};
   assert.deepEqual(reportDetails(msg,bot),{reporter:uid,observed:'CarPlay disappeared.',summary:'CarPlay disappeared.',reportText:'**Observed Behavior**\nCarPlay disappeared.'});
   assert.equal(reportDetails(msg,uid),null);
+  msg.embeds[0].fields.push({name:'Companion report',value:'https://discord.com/channels/1387432184121393333/1575000066366644244'});
+  assert.equal(reportDetails(msg,bot),null);
 });
 test('unconfigured deployments perform no monitoring or Discord actions',async()=>{
   await pollReferrals({});
@@ -144,10 +146,12 @@ test('new linked ticket mentions the original reporter and both maintainers once
   const rows=new Map([['source:'+source,{DRIVING_FORUM_ID:forum,DRIVING_REPORT_BOT_ID:reporter}],['report:'+source,{source,reporter,observed:'CarPlay disconnected',reportText:'**Observed Behavior**\nCarPlay disconnected\n\n**Expected Behavior**\nAudio should continue.',category:'Phone app',state:'pending'}]]);
   const store={get:k=>rows.get(k),put:(k,v)=>rows.set(k,v),transaction:fn=>fn(store)};
   const env={DRIVING_SAMPLE_THREAD_ID:source,COMPANION_REVIEW_THREAD_ID:review,DISCORD_BOT_TOKEN:'fixture',REPORT_MAINTAINER_ID:nate,ANDROID_REPORT_MAINTAINER_ID:di,FIRESTAR_DISCORD_USER_ID:firestar};
+  env.AI={run:async()=>({choices:[{message:{content:'CarPlay audio disconnects'}}]})};
   const posts=[];
   t.mock.method(globalThis,'fetch',async(url,opts)=>{
     if(opts.method==='GET' && url.endsWith('/channels/'+review))return Response.json({type:12,guild_id:guild});
     assert.ok(url.endsWith('/channels/1565235002734809168/threads'));
+    assert.equal(JSON.parse(opts.body).name,'🟠 Phone app — CarPlay audio disconnects');
     posts.push(JSON.parse(opts.body).message);
     return new Response('',{status:403});
   });
@@ -157,7 +161,8 @@ test('new linked ticket mentions the original reporter and both maintainers once
   }
   for(const [index,ids] of [[0,[reporter,nate,di]],[1,[nate,di]]]){
     assert.deepEqual(posts[index].allowed_mentions,{parse:[],users:ids});
-    const text=posts[index].components[0].components[0].content;
+    const text=posts[index].content;
+    assert.equal(posts[index].flags,undefined);
     for(const id of ids)assert.equal(text.split('<@'+id+'>').length,2);
     assert.ok(!text.includes(firestar));
     assert.ok(text.includes('Audio should continue.'));
@@ -242,4 +247,45 @@ test('review thread replies are shared from acknowledgement through final card; 
     assert.equal(Boolean(denied.data.flags & 64),!inReview);
     assert.match(JSON.stringify(denied.data),/requires StarPilot Sage/);
   }
+});
+
+test('legacy StarPort transfer uses the selected post, preserves its ZIP, and reuses its ticket', async t=>{
+  const {referralStore,legacyStarPortPost}=await import('./referrals.mjs');
+  const guild='1387432184121393333',channel='111111111111111111',message='222222222222222222',reporter='333333333333333333';
+  const attachment={filename:'starpilot-starport-logs-20261125-090614.zip',size:4,url:'https://cdn.discordapp.com/attachments/'+channel+'/123/report.zip'};
+  const post={channel_id:channel,webhook_id:'444444444444444444',author:{bot:true},attachments:[attachment],
+    content:'**StarPort logs from 35ac1fb5**\nCar: PRIUS\nNote: screen missing\nsecond line\nFollow-up: Discord `cfranyota`'};
+  assert.equal(legacyStarPortPost({...post,webhook_id:null}),null);
+  const rows=new Map(),store={get:k=>rows.get(k),put:(k,v)=>rows.set(k,v),transaction:fn=>fn(store)};
+  let submissions=0,notices=0,forum='other';
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    if(String(url)===attachment.url)return new Response('PK12');
+    const path=new URL(url).pathname.replace('/api/v10','');
+    if(path==='/channels/'+channel)return Response.json({type:11,guild_id:guild,parent_id:'parent'});
+    if(path==='/channels/parent')return Response.json({type:15,guild_id:guild,name:forum});
+    if(path==='/channels/'+channel+'/messages/'+message)return Response.json(post);
+    if(path==='/guilds/'+guild+'/members/'+reporter)return Response.json({user:{id:reporter,username:'cfranyota'}});
+    assert.equal(path,'/channels/'+channel+'/messages');
+    const notice=JSON.parse(options.body);
+    assert.equal(notice.message_reference.message_id,message);
+    assert.match(JSON.stringify(notice.components),/StarPilotHQ testing branch/);
+    notices++; return Response.json({id:'notice'});
+  });
+  const env={DISCORD_BOT_TOKEN:'test',REPORTS:{idFromName:id=>id,get:id=>({fetch:async(url,{body})=>{
+    assert.equal(id,reporter);
+    assert.equal(url,'https://reports/submit-stage');
+    const data=JSON.parse(body.get('metadata'));
+    assert.equal(data.description,'screen missing\nsecond line');
+    assert.equal(data.source,'starport');
+    assert.equal(await body.get('archive').text(),'PK12');
+    submissions++;
+    return Response.json({sent:true,threadURL:'https://discord.com/channels/'+guild+'/123/123'});
+  }})}};
+  const move=async()=> (await referralStore('/referrals/legacy-starport',{json:()=>({channel,message,reporter})},store,env)).json();
+  assert.match((await move()).message,/#starport-reports/);
+  forum='starport-reports';
+  assert.match((await move()).message,/transferred/);
+  assert.match((await move()).message,/transferred/);
+  assert.equal(submissions,1);
+  assert.equal(notices,1);
 });

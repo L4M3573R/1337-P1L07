@@ -164,12 +164,15 @@ def get_radar_can_parser(CP):
   # MRR35 publishes many unused/unknown fields in each object packet. Decode
   # the four consumed track fields, retaining parser integrity fields automatically.
   # 1337: the MRR30 / 0x210-0x21F banks carry two tracks of 16 fields per message, of which _update reads the same four
-  # per track; decoding only those cuts card's radar parsing to a quarter (card shares its core with controlsd).
+  # (plus REL_ACCEL on the Elantra Hybrid) per track; decoding only those cuts card's radar parsing to a quarter (card
+  # shares its core with controlsd).
   if mrr35:
     selected = {name: ('STATE', 'LONG_DIST', 'LAT_DIST', 'REL_SPEED') for name, _ in messages}
   elif mrr30 or gv70:
     fields = ('STATE', 'LONG_DIST', 'LAT_DIST', 'REL_SPEED', 'REL_ACCEL')
     selected = {name: tuple(f'{i}_{f}' for i in (1, 2) for f in fields) for name, _ in messages}
+  elif radar_dbc(CP) == "hyundai_kia_mando_front_radar_generated":
+    selected = {name: ('STATE', 'AZIMUTH', 'LONG_DIST', 'REL_SPEED') for name, _ in messages}
   else:
     selected = None
   return CANParser(radar_dbc(CP), messages, radar_bus(CP) if mrr35 or mrr30 or gv70 else 1, signals=selected)

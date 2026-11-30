@@ -129,6 +129,9 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
         highway = float(np.interp(speed, [27.0, 29.0], [0.0, 1.0]))
         arc = float(np.interp(abs(setpoint), [0.45, 0.65, 1.25, 1.6], [0.0, 1.0, 1.0, 0.0]))
         threshold += 0.18 * highway * arc
+        high_speed = float(np.interp(speed, (28., 30., 33., 36.), (0., 1., 1., 0.)))
+        shallow_arc = float(np.interp(abs(setpoint), (.35, .45, .70, .90), (0., 1., 1., 0.)))
+        threshold += .80 * high_speed * shallow_arc
       return threshold, 1 + (
         shaping.get_ioniq_5_friction_scale(speed, setpoint, jerk) - 1
       ) * shaping.get_ioniq_5_center_taper_scale(setpoint, speed)
@@ -163,7 +166,29 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
       return shaping.get_kona_ev_2022_friction_threshold(speed, setpoint), 1
     return (base, 1.0)
 
-  def pid_error_context(self, error):
+  def pid_error_context(self, error, setpoint, speed):
+    if self.profile == 'tucson_4th_gen' and not (self.steering_pressed or self.previous_pressed):
+      speed_weight = np.interp(speed, (4., 7., 18., 22.), (0., 1., 1., 0.))
+      shallow_curve = np.interp(abs(setpoint), (.65, 1.15), (1., 0.))
+      steady_speed = np.interp(speed, (8., 10., 15., 18.), (0., 1., 1., 0.))
+      steady_curve = np.interp(abs(setpoint), (.5, .85), (1., 0.))
+      steady_demand = np.interp(abs(self.jerk_filter.x), (.5, 1.0), (1., 0.))
+      damping = .15 * speed_weight * shallow_curve + .30 * steady_speed * steady_curve * steady_demand
+      if 21. < speed < 31. and abs(error) > .14:
+        highway = np.interp(speed, (21., 24., 27., 31.), (0., 1., 1., 0.))
+        curve = np.interp(abs(setpoint), (.9, 1.7), (1., 0.))
+        transition = np.interp(abs(self.jerk_filter.x), (.8, 1.5), (1., 0.))
+        feedback = np.interp(abs(error), (.14, .38), (0., 1.))
+        damping += .35 * highway * curve * transition * feedback
+      feedback = error * (1.0 - damping)
+      if abs(error) > .12 and abs(setpoint) < 1.55 and (1. < speed < 5. or 15. < speed < 31.):
+        road_weight = np.interp(speed, (15., 18., 27., 31.), (0., 1., 1., 0.))
+        crawl_weight = np.interp(speed, (1., 2., 3.5, 5.), (0., 1., 1., 0.))
+        turn_weight = np.interp(abs(setpoint), (.62, 1.55), (1., 0.))
+        steady_weight = np.interp(abs(self.jerk_filter.x), (.65, 1.5), (1., 0.))
+        error_weight = np.interp(abs(error), (.12, .38), (0., 1.))
+        feedback *= 1.0 - (.42 * road_weight + .22 * crawl_weight) * turn_weight * steady_weight * error_weight
+      return feedback
     return error * (1.0 - shaping.KIA_CARNIVAL_HEV_CENTER_ERROR_REDUCTION * self.hev_center_weight)
 
   def jerk_deadzone(self, setpoint, jerk, measurement, speed):
@@ -197,7 +222,19 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
         * shaping.get_kia_carnival_highway_transition_output_scale(setpoint, jerk, speed)
       )
     if self.profile == 'tucson_4th_gen':
-      return value * shaping.get_tucson_4th_gen_center_taper_scale(setpoint, speed)
+      value *= shaping.get_tucson_4th_gen_center_taper_scale(setpoint, speed)
+      if 5.0 < speed < 21.0 and abs(setpoint) < 1.25 and abs(setpoint - measurement) > .16:
+        speed_weight = np.interp(speed, (5., 7., 16., 21.), (0., 1., 1., 0.))
+        turn_weight = np.interp(abs(setpoint), (.75, 1.25), (1., 0.))
+        error_weight = np.interp(abs(setpoint - measurement), (.16, .60), (0., 1.))
+        value *= 1.0 - .35 * speed_weight * turn_weight * error_weight
+      if (16.0 < speed < 31.0 and abs(setpoint) < 1.35 and abs(setpoint - measurement) > .16 and
+          not (self.steering_pressed or self.previous_pressed)):
+        speed_weight = np.interp(speed, (16., 20., 27., 31.), (0., 1., 1., 0.))
+        turn_weight = np.interp(abs(setpoint), (.85, 1.35), (1., 0.))
+        error_weight = np.interp(abs(setpoint - measurement), (.16, .52), (0., 1.))
+        value *= 1.0 - .28 * speed_weight * turn_weight * error_weight
+      return value
     if self.profile == 'kona_non_scc':
       value *= shaping.get_kona_non_scc_center_taper_scale(setpoint, speed)
       if value * setpoint > 0 or setpoint * jerk < 0:

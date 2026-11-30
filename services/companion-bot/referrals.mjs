@@ -1,6 +1,7 @@
+import {issueSummary} from './issue-summary.mjs';
 import {botPost,ticketTitle,ticketStates,messageText,privateCard,supportCard} from './bot-delivery.mjs';
 import {caseButtons} from './case-actions.mjs';
-import {discordTags,supportForum,supportTags} from './thread-tags.mjs';
+import {discordTags,galaxyReportTags,supportForum,supportTags} from './thread-tags.mjs';
 
 const guild='1387432184121393333';
 const command='Refer to Companion Support';
@@ -57,6 +58,8 @@ export function reportDetails(message,bot){
   if(message.author?.id!==bot || !message.author?.bot)return null;
   const embeds=message.embeds||[];
   const fields=embeds.flatMap(embed=>embed.fields||[]);
+  // StarBot already accepted this ticket from Companion; avoid offering it back.
+  if(fields.some(f=>f.name==='Companion report' && new RegExp('^https://discord\\.com/channels/'+guild+'/\\d{17,20}$').test(f.value)))return null;
   const by=fields.find(f=>/^(by|reporter|submitted by|requested by)$/i.test(f.name.trim()))?.value;
   const reporter=/^<@!?(\d{17,20})>/.exec(by||message.content||'')?.[1];
   if(!reporter)return null;
@@ -185,11 +188,13 @@ export async function referralStore(path,request,store,env){
     }while(startAfter);
     return Response.json(null,{status:404});
   }
+  if(path==='/referrals/legacy-starport')return Response.json(await moveLegacy(store,env,await request.json()));
   if(!configured(env))return Response.json({message:'Referral review is awaiting setup.'},{status:503});
   env=await resolveSource(store,env);
   await staffDestination(env);
   if(path.endsWith('/scan')){
     await ensureGuildCommand(store,env,'refer-command-v1',{name:command,type:3});
+    await ensureGuildCommand(store,env,'test-app-command-v1',{name:'test-app',type:1,description:'Ask the reporter to test the latest available iPhone or Android app beta'});
     await ensureGuildCommand(store,env,'staff-action-command-v1',{name:'companion-staff-action',type:1,description:'Open Staff Actions privately for this Companion ticket'});
     const start=await store.get('start');
     if(!start){await store.put('start',Date.now());return Response.json({ready:true});}
@@ -230,12 +235,15 @@ export async function referralStore(path,request,store,env){
   if(action==='move'&&previous?.state==='creating')return recoverMove(store,env,key,previous);
   if(!['offering','pending'].includes(previous?.state))return Response.json({message:'This referral has already been handled.'});
   const reportKind=previous.category==='StarPort'?'starport':previous.category==='Bluetooth controller'?'controller':'connection';
-  const title=previous.category+' — '+(previous.observed||'').replace(/\s+/g,' ').slice(0,68);
   const evidence=[previous.sourceTitle,previous.observed,previous.summary].join(' ');
   const apple=/\b(?:iphone[s]?|ios|car[ -]?play)\b/i.test(evidence);
   const android=/\bandroid\b/i.test(evidence);
   const platform=selected||previous.platform||(reportKind==='starport'?'android':apple===android?null:apple?'ios':'android');
   if(action==='move'&&!platform)return Response.json({message:'Choose the phone platform for this ticket.',choosePlatform:true});
+  const details=[previous.observed,previous.reportText||previous.summary,previous.sourceTitle].filter(Boolean).join('\n');
+  const title=action==='move'
+    ? previous.category+' — '+(await issueSummary(env.AI,details,details.replace(/\*\*[^*]+\*\*/g,''))).slice(0,68)
+    : previous.title;
   const record=await store.transaction(async tx=>{
     const current=await tx.get(key);
     if(!['pending','offering'].includes(current?.state))return null;
@@ -244,16 +252,16 @@ export async function referralStore(path,request,store,env){
   });
   if(!record)return Response.json({message:'Another staff action is already in progress.'});
   if(action==='leave')return Response.json({message:'Left in driving feedback.'});
-  const tags=[supportTags.Open];
-  if(reportKind==='controller'&&id(env.CONTROLLER_FORUM_TAG_ID))tags.push(env.CONTROLLER_FORUM_TAG_ID);
-  else tags.push(supportTags[platform==='ios'?'iOS':'Android']);
+  const tags=reportKind==='connection'
+    ? [supportTags.Open,supportTags[platform==='ios'?'iOS':'Android']]
+    : galaxyReportTags(env,reportKind,platform);
   const recipients=[...new Set([record.reporter,env.REPORT_MAINTAINER_ID,env.ANDROID_REPORT_MAINTAINER_ID].filter(id))];
   const mentions=recipients.map(user=>'<@'+user+'>').join(' ');
   const original=record.reportText||record.summary||record.observed;
   const excerpt=original.length>3200?original.slice(0,3199)+'…':original;
-  const card=supportCard('',mentions+'\n\n**'+record.category+' support**\nWe moved your report here from driving feedback so the Companion support team can help. We copied your report below. You can reply in this thread with updates.\n\n'+excerpt+'\n\n[Original driving report]('+urlFor(source)+')',caseButtons(record.reporter,platform));
+  const content=mentions+'\n\n**'+record.category+' support**\nWe moved your report here from driving feedback so the Companion support team can help. We copied your report below. You can reply in this thread with updates.\n\n'+excerpt+'\n\n[Original driving report]('+urlFor(source)+')';
   let receipt;
-  try{receipt=await botPost(env,supportForum,{...card,thread_name:title,applied_tags:tags,allowed_mentions:{parse:[],users:recipients}});}
+  try{receipt=await botPost(env,supportForum,{content,components:caseButtons(record.reporter,platform),thread_name:title,applied_tags:tags,allowed_mentions:{parse:[],users:recipients}});}
   catch{return Response.json({message:'Ticket delivery is uncertain. Choose Move again in a minute to check Discord.'});}
   if(!receipt.ok){
     if(receipt.status>=400&&receipt.status<500)await store.put(key,record);
@@ -352,8 +360,68 @@ async function finishMove(store,env,key,record){
   }
 }
 
+// Legacy StarPort reused one forum thread per device. Migrate the selected message only.
+export function legacyStarPortPost(message){
+  if(!id(message?.webhook_id)||!message.author?.bot||!/^\*\*StarPort logs from [^\n]+\*\*\r?$/m.test(message.content||''))return null;
+  const zip=message.attachments?.find(a=>/^starpilot-starport-logs-[\w-]+\.zip$/i.test(a.filename));
+  if(!zip)return null;
+  return {zip,note:/(?:^|\n)Note: ([\s\S]*?)(?:\r?\nFollow-up:|$)/.exec(message.content)?.[1]?.trim()||'StarPort diagnostics',
+    handle:/\nFollow-up: Discord `([\w.#-]+)`\s*$/.exec(message.content)?.[1]};
+}
+
+async function moveLegacy(store,env,{channel,message,reporter}){
+  if(![channel,message,reporter].every(id))return {message:'Choose a Discord member for this report.'};
+  const thread=await discordTags(env,'/channels/'+channel);
+  if(thread.type!==11||thread.guild_id!==guild)return {message:'Select a report in the original StarPort forum.'};
+  const parent=await discordTags(env,'/channels/'+thread.parent_id);
+  if(parent.type!==15||parent.guild_id!==guild||parent.name!=='starport-reports')return {message:'Select a message in #starport-reports.'};
+  const member=await discordTags(env,'/guilds/'+guild+'/members/'+reporter);
+  if(member.user?.id!==reporter||member.user.bot)return {message:'Choose the member who submitted the report.'};
+  const key='legacy-starport:'+message;
+  const record=await store.transaction(async tx=>{
+    const existing=await tx.get(key);
+    if(existing)return existing;
+    const fresh={reference:crypto.randomUUID(),reporter};
+    await tx.put(key,fresh);
+    return fresh;
+  });
+  if(record.reporter!==reporter)return {message:'Another staff action already selected a different reporter for this post.'};
+  let link=record.link;
+  if(!link){
+    const post=await discordTags(env,'/channels/'+channel+'/messages/'+message);
+    const details=legacyStarPortPost(post);
+    if(!details||post.channel_id!==channel)return {message:'The original StarPort report or ZIP is unavailable.'};
+    const {zip,note}=details;
+    const url=new URL(zip.url);
+    if(url.origin!=='https://cdn.discordapp.com'||!url.pathname.startsWith('/attachments/'+channel+'/')||!(zip.size>0&&zip.size<=10*1024*1024))
+      return {message:'The original ZIP is unavailable or exceeds 10 MB.'};
+    const archive=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(15000)});
+    if(!archive.ok)return {message:'Discord could not download the original ZIP. Retry the command.'};
+    const file=await archive.blob();
+    if(file.size!==zip.size)return {message:'Discord returned an incomplete ZIP. Retry the command.'};
+    const form=new FormData();
+    form.set('metadata',JSON.stringify({user:{id:reporter,username:member.user.username},platform:'android',source:'starport',
+      reference:record.reference,description:note,deviceCapture:true}));
+    form.set('archive',file,zip.filename);
+    const owner=env.REPORTS.get(env.REPORTS.idFromName(reporter));
+    const submission=await owner.fetch('https://reports/submit-stage',{method:'POST',body:form});
+    const receipt=await submission.json();
+    if(!submission.ok||!receipt.sent)return {message:receipt.error||'Could not confirm the Companion ticket.'};
+    link=receipt.threadURL;
+    await store.put(key,{...record,link});
+  }
+  const ticket='[Open the Companion ticket]('+link+')';
+  if(!record.notified){
+    const text='**Your StarPort report moved to Companion support**\n<@'+reporter+'>, we copied your note and logs. '+ticket+' to follow up. If staff ask for fresh logs, update your comma to the latest [StarPilotHQ testing branch](https://github.com/StarPilotHQ/StarPilot/tree/testing), then open Galaxy’s StarPort support page.';
+    const notice=await botPost(env,channel,{...supportCard('',text,[]),message_reference:{message_id:message},allowed_mentions:{parse:[],users:[reporter],replied_user:false},nonce:'sp-'+message,enforce_nonce:true});
+    if(!notice.ok)return {message:'Ticket created. Retry the command to post the link in the original thread. '+ticket};
+    await store.put(key,{...record,link,notified:true});
+  }
+  return {message:'StarPort report transferred. '+ticket};
+}
+
 export function isReferral(i){
-  return (i.type===2 && i.data?.type===3 && i.data.name===command) || (i.type===3 && /^refer:(leave|move|retry|ios|android):\d{17,20}$/.test(i.data?.custom_id||''));
+  return (i.type===3 && /^legacy-starport:\d{17,20}$/.test(i.data?.custom_id||'')) || (i.type===2 && i.data?.type===3 && i.data.name===command) || (i.type===3 && /^refer:(leave|move|retry|ios|android):\d{17,20}$/.test(i.data?.custom_id||''));
 }
 export async function referralInteraction(i,env,ctx){
   const inReview=configured(env)&&i.guild_id===guild&&i.channel_id===env.COMPANION_REVIEW_THREAD_ID;
@@ -362,16 +430,24 @@ export async function referralInteraction(i,env,ctx){
     : privateCard(text,controls);
   const reply=text=>Response.json({type:4,data:card(text)});
   const manual=i.type===2;
-  if(!configured(env)||i.guild_id!==guild||(!manual && i.channel_id!==env.COMPANION_REVIEW_THREAD_ID))return reply('Use the configured support review thread.');
+  const legacySelect=i.type===3 && /^legacy-starport:\d{17,20}$/.test(i.data?.custom_id||'');
+  if(!configured(env)||i.guild_id!==guild||(!manual && !legacySelect && i.channel_id!==env.COMPANION_REVIEW_THREAD_ID))return reply('Use the configured support review thread.');
   const settings=env.REPORTS.get(env.REPORTS.idFromName('companion-bot-setup'));
   const sage=await settings.fetch('https://reports/sage-role');
   if(!sage.ok || !i.member?.roles?.includes((await sage.json()).id))return reply('This action requires StarPilot Sage.');
+  const target=i.data?.target_id;
+  const oldPost=manual && legacyStarPortPost(i.data?.resolved?.messages?.[target]);
+  if(oldPost && id(target)){
+    const hint=oldPost.handle?' The submitted handle was **'+oldPost.handle+'**.':'';
+    const picker={type:1,components:[{type:5,custom_id:'legacy-starport:'+target,placeholder:'Select the reporter to move this report',min_values:1,max_values:1}]};
+    return Response.json({type:4,data:privateCard('**Confirm the StarPort reporter**'+hint+' Select their Discord account to copy this note and ZIP to Companion support.',[picker])});
+  }
   const [,action,source]=manual?['','manual',i.channel_id]:i.data.custom_id.split(':');
   ctx.waitUntil((async()=>{
     let controls=[];
     let text='Could not confirm this referral. Check the review thread.';
     try{
-      const res=await object(env).fetch('https://reports/referrals/action',{method:'POST',body:JSON.stringify({action,source,actor:i.member.user.id})});
+      const res=legacySelect ? await object(env).fetch('https://reports/referrals/legacy-starport',{method:'POST',body:JSON.stringify({channel:i.channel_id,message:i.data.custom_id.split(':')[1],reporter:i.data.values?.[0]})}) : await object(env).fetch('https://reports/referrals/action',{method:'POST',body:JSON.stringify({action,source,actor:i.member.user.id})});
       const result=await res.json();
       text=result.message||text;
       const choices=result.choosePlatform?[['ios','iOS'],['android','Android']]:result.retryMove?[['retry','Retry creation']]:[];

@@ -4,7 +4,7 @@ from typing import Any
 
 from openpilot.cereal import log
 from openpilot.common.constants import CV
-from openpilot.selfdrive.selfdrived.events import EVENTS, ET, EventName
+from openpilot.selfdrive.selfdrived.events import Alert, EVENTS, ET, EventName
 from openpilot.starpilot.ui.onroad_state import AlertSize, OnroadAlert
 
 TURN_GUIDANCE_MAX_SPEED = 20 * CV.MPH_TO_MS  # blinker turn guidance applies below lane-change speed
@@ -50,6 +50,8 @@ def lateral_lane_alert(native: OnroadAlert, *, car: Any, control: Any, model: An
   else:
     return native
   warning = EVENTS[event][ET.WARNING]
+  if not isinstance(warning, Alert):
+    return native
   name = next(name for name in ('preLaneChangeLeft', 'preLaneChangeRight', 'laneChangeBlocked', 'laneChange')
               if getattr(EventName, name) == event)
   return OnroadAlert((AlertSize.NONE, AlertSize.SMALL, AlertSize.MID, AlertSize.FULL)[warning.alert_size],

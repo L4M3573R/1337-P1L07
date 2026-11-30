@@ -53,6 +53,17 @@ FEATURES = [
    [(STARPILOT + 'longitudinal/downhill_coast.py', r'def regen_coast_accel'),
     ('openpilot/selfdrive/controls/lib/longitudinal_planner.py', r'downhill_roll = regen_coast_accel')],
    [STARPILOT + 'longitudinal/tests/test_downhill_coast.py']),
+  ('CEM: no stop light above 65 mph or during a lane change at speed (phantom hard braking, 2026-11-25); '
+   'stop release keeps the departing-lead rule through upstream\'s turn handling',
+   [(STARPILOT + 'conditional_mode/stop.py', r'NO_LIGHT_ABOVE_MPH = 65'), (STARPILOT + 'conditional_mode/stop.py', r'lane_change = '),
+    (STARPILOT + 'conditional_mode/stop_release.py', r'LEAD_MAX_DISTANCE_M = 40'),
+    (STARPILOT + 'conditional_mode/stop_release.py', r'required_extent = min\(clear_road')],
+   [STARPILOT + 'conditional_mode/tests/test_stop.py', STARPILOT + 'conditional_mode/tests/test_stop_release.py']),
+  ('Onroad drawing after the 2026-11-30 merge: lead and stop markers step by real frame time; the path projection waits '
+   'only while nothing is drawn (upstream\'s faded disengaged path still projects)',
+   [(STARPILOT + 'ui/path_markers.py', r'from openpilot.system.ui.lib.frame_filter import FrameFilter'),
+    ('openpilot/selfdrive/ui/mici/onroad/model_renderer.py', r'hidden = not available')],
+   ['openpilot/selfdrive/ui/tests/test_mici_projection_batch.py']),
   ('Fuel ledger warm-up by BlueDriver coolant, filled in for older drives from the BlueDriver logs; weekly levers report',
    [(STARPILOT + 'efficiency/coolant_backfill.py', r'def backfill'), (STARPILOT + 'efficiency/levers.py', r'PLACARD_PSI = 33')],
    [STARPILOT + 'efficiency/tests/test_coolant_backfill.py', STARPILOT + 'efficiency/tests/test_levers.py']),

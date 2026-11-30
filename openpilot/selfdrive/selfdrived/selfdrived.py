@@ -43,6 +43,7 @@ from opendbc.car.gm.steering_authority import monitored_profile
 from openpilot.starpilot.car.gm.steering_companion import SteeringCompanion
 from openpilot.starpilot.car.hyundai.aol import qualified_ioniq6
 from opendbc.car.gm.values import CAR as GM_CAR
+from opendbc.car.subaru.values import CAR as SUBARU_CAR, FROGGER_ANGLE_SIBLINGS
 from opendbc.car.gm.values import (GMFlags, bolt_pedal_in_drive_requires_low, is_bolt_euv_longitudinal, is_ordinary_ascm_profile,
                                   is_ordinary_camera_profile, is_ordinary_sdgm_profile, is_volt_ascm_longitudinal, malibu_hybrid_profile)
 from openpilot.starpilot.aol.intent import read_settings
@@ -106,6 +107,9 @@ class SelfdriveD:
       cloudlog.info("selfdrived got CarParams")
     else:
       self.CP = CP
+    # The Params reader owns its immutable bytes. Injected CarParams can change.
+    self._startup_cp = self.CP if CP is None else None
+    self._startup_cp_identity = cp_identity(self.CP) if self._startup_cp is not None else None
 
     self.aol_replay = feature_enabled(self.params, self.CP, 'aol', os.environ)
     self.ordinary_axis_ack_required = axis_policy_for(self.CP).ordinary_axis_ack_required
@@ -123,8 +127,11 @@ class SelfdriveD:
     self.aol_transport_pause = TransportPause(self.CP, self.aol_session_id)
     self.aol_fault_reason = 'none'
     self.steering_authority_unavailable = False
+    from openpilot.starpilot.car.gm.aol import steering_raw_projection_owner
+    self._startup_steering_monitored = self.CP.brand == 'gm' and monitored_profile(self.CP)
+    self._startup_raw_projection = steering_raw_projection_owner(self.CP, monitored=self._startup_steering_monitored)
     self.steering_companion = (SteeringCompanion(messaging.sub_sock('starpilotCarState', conflate=False))
-                               if monitored_profile(self.CP) else None)
+                               if self._startup_steering_monitored else None)
     self.force_stop_hold_alert = HoldAlertState()
     self.aol_car_state_log_ns = 0
     self.aol_last_intent = None
@@ -272,9 +279,9 @@ class SelfdriveD:
     elif self.CP.secOcRequired and not self.CP.secOcKeyAvailable:
       self.startup_event = EventName.startupNoSecOcKey
 
-    if not car_recognized:
+    set_offroad_alert("Offroad_CarUnrecognized", not car_recognized)
+    if not car_recognized and self.params.get_bool("OpenpilotEnabledToggle"):
       self.events.add(EventName.carUnrecognized, static=True)
-      set_offroad_alert("Offroad_CarUnrecognized", True)
     elif self.CP.passive:
       self.events.add(EventName.dashcamMode, static=True)
 
@@ -292,7 +299,8 @@ class SelfdriveD:
     return update_big_model_status(self)
 
   def _update_steering_authority(self, CS):
-    if self.CP.brand != 'gm' or not monitored_profile(self.CP):
+    fixed_cp = self.CP is getattr(self, '_startup_cp', None)
+    if self.CP.brand != 'gm' or not (self._startup_steering_monitored if fixed_cp else monitored_profile(self.CP)):
       self.steering_authority_unavailable = False
       return
     companion = getattr(self, 'steering_companion', None)
@@ -306,15 +314,17 @@ class SelfdriveD:
     source_current = bool(getattr(self, 'conditional_car_state_valid', False) and CS.canValid and not CS.canTimeout and
                           0 < source_ns <= now_ns and now_ns - source_ns <= INTENT_MAX_AGE_NS)
     from openpilot.starpilot.car.gm.aol import steering_raw_projection_owner, steering_source_gap_intent_only
+    raw_projection = drained and (self._startup_raw_projection if fixed_cp else
+                                   steering_raw_projection_owner(self.CP, monitored=True))
     pair = companion.current(self.sm, source_ns=source_ns, now_ns=now_ns, drain=False,
-                             allow_raw_projection=steering_raw_projection_owner(self.CP)) if drained else None
+                             allow_raw_projection=raw_projection) if drained else None
     if not source_current:
       pair = None
     previous_axes = self.aol_axis_decision
     expected_active = self.active or previous_axes.lateral_active or previous_axes.longitudinal_active
     if pair is not None:
       self.steering_authority_unavailable = pair
-    elif expected_active and not (drained and steering_source_gap_intent_only(self, CS, companion, now_ns)):
+    elif expected_active and not (drained and steering_source_gap_intent_only(self, CS, companion, now_ns, raw_projection=raw_projection)):
       self.steering_authority_unavailable = True
     if getattr(self, 'steering_authority_unavailable', False):
       self.events.add(EventName.controlsMismatch)
@@ -843,12 +853,14 @@ class SelfdriveD:
       timed_out = self.sm.frame * DT_CTRL > 6.
       if all_valid or timed_out or (SIMULATION and not REPLAY):
         available_streams = VisionIpcClient.available_streams("camerad", block=False)
-        if VisionStreamType.VISION_STREAM_NARROW_ROAD not in available_streams:
-          self.sm.ignore_alive.add('narrowRoadCameraState')
-          self.sm.ignore_valid.add('narrowRoadCameraState')
-        if VisionStreamType.VISION_STREAM_WIDE_ROAD not in available_streams:
-          self.sm.ignore_alive.add('wideRoadCameraState')
-          self.sm.ignore_valid.add('wideRoadCameraState')
+        for stream, service in ((VisionStreamType.VISION_STREAM_NARROW_ROAD, 'narrowRoadCameraState'),
+                                (VisionStreamType.VISION_STREAM_WIDE_ROAD, 'wideRoadCameraState')):
+          if stream not in available_streams:
+            for ignored in (self.sm.ignore_alive, self.sm.ignore_valid):
+              if isinstance(ignored, set):
+                ignored.add(service)
+              elif service not in ignored:
+                ignored.append(service)
 
         if REPLAY and any(ps.controlsAllowed for ps in self.sm['pandaStates']):
           self.state_machine.state = State.enabled
@@ -1011,7 +1023,8 @@ class SelfdriveD:
            qualified_gm(self.CP) and not sample.cruiseState.available or
            (sample.gearShifter not in (car.CarState.GearShifter.drive, car.CarState.GearShifter.sport,
                                        car.CarState.GearShifter.low, car.CarState.GearShifter.brake) and
-            not (self.CP.carFingerprint == "SUBARU_LEGACY_2025" and sample.gearShifter == car.CarState.GearShifter.manumatic))
+            not (self.CP.carFingerprint in FROGGER_ANGLE_SIBLINGS | {SUBARU_CAR.SUBARU_LEGACY_2025} and
+                 sample.gearShifter == car.CarState.GearShifter.manumatic))
            for sample, valid in samples):
       return 0
     native = current_native(self.sm, self.CP, now_ns=now_ns, axis_session_id=session)
@@ -1324,7 +1337,7 @@ class SelfdriveD:
       # The driver is steering (e.g. full lock in a lot): keep the fault event, drop its banner and chime.
       alerts = [alert for alert in alerts if alert.alert_type != STEER_TEMP_ALERT]
       self.AM.alerts.pop(STEER_TEMP_ALERT, None)
-    if self.CP.carFingerprint == "SUBARU_LEGACY_2025":
+    if self.CP.carFingerprint in FROGGER_ANGLE_SIBLINGS | {SUBARU_CAR.SUBARU_LEGACY_2025}:
       alerts = [alert for alert in alerts if alert.alert_type not in ("pcmEnable/enable", "pcmDisable/userDisable")]
       self.AM.alerts.pop("pcmEnable/enable", None)
       self.AM.alerts.pop("pcmDisable/userDisable", None)
@@ -1399,7 +1412,7 @@ class SelfdriveD:
   def ordinary_source_withdrawal(self):
     accepted = self.aol_ordinary_source_anchor[2]
     native = self.aol_ordinary_source_native
-    lateral_grant = bool(accepted.allowedLatch and accepted.lateralArmed and not accepted.pauseLateral and
+    lateral_grant = bool(accepted is not None and native is not None and accepted.allowedLatch and accepted.lateralArmed and not accepted.pauseLateral and
                          not getattr(self, 'aol_dm_lateral_inhibit', False) and
                          native.requestedLateral and native.lateralAllowed)
     # Both commands remain inactive. This ACK describes only an actual native
@@ -1620,6 +1633,13 @@ class SelfdriveD:
         user_disable = any(event.userDisable and event.name != EventName.buttonCancel for event in self.events.to_msg())
     if user_disable and fresh_successor and decision.lateral_active and not decision.longitudinal_active and self.CP.brand == 'mazda':
       from openpilot.starpilot.car.mazda.aol import physical_cancel_lateral_allowed
+      native = current_native(self.sm, self.CP, now_ns=now_ns, axis_session_id=self.aol_session_id)
+      if physical_cancel_lateral_allowed(self.CP, CS, intent, native, settings=self.aol_settings,
+          previous=decision, source_ns=source_ns, now_ns=now_ns, axis_session_id=self.aol_session_id):
+        user_disable = any(event.userDisable and event.name != EventName.buttonCancel for event in self.events.to_msg())
+    if (user_disable and fresh_successor and proof[8] and self.CP.brand == 'volkswagen' and
+        decision.lateral_active and not decision.longitudinal_active):
+      from openpilot.starpilot.car.volkswagen.aol import physical_cancel_lateral_allowed
       native = current_native(self.sm, self.CP, now_ns=now_ns, axis_session_id=self.aol_session_id)
       if physical_cancel_lateral_allowed(self.CP, CS, intent, native, settings=self.aol_settings,
           previous=decision, source_ns=source_ns, now_ns=now_ns, axis_session_id=self.aol_session_id):
@@ -2178,7 +2198,7 @@ class SelfdriveD:
     """An established host LAT request lost its native grant, not a cold wait."""
     pause = getattr(self, 'aol_transport_pause', None)
     prior = getattr(pause, 'observed_native', None)
-    if (not honda_aol_qualified(self.CP, marked_only=True) or not source_current or
+    if (pause is None or not honda_aol_qualified(self.CP, marked_only=True) or not source_current or
         not self.initialized or not previous.lateral_active or not requested.desired_lateral or
         native is None or previous_intent is None or intent is None or not previous_intent.producerSessionId or
         previous_intent.producerSessionId != intent.producerSessionId or
@@ -2206,6 +2226,9 @@ class SelfdriveD:
                 current_native(self.sm, self.CP, now_ns=now_ns, axis_session_id=self.aol_session_id) == native and
                 healthy_transport(self.sm, self.CP, CS, self.aol_session_id, now_ns, native))
 
+
+  def _reconciled_input_pairs(self, companion):
+    return dict(companion.samples) if companion is not None and self.aol_reconciled_sources else {}
 
   def step(self):
     self.aol_lag_takeover_alert = False
@@ -2264,7 +2287,7 @@ class SelfdriveD:
     self.aol_decision_native = native
     if self.aol_replay:
       previous_intent = getattr(self, 'aol_last_intent', None)
-      reconciled_pairs = dict(intent_companion.samples) if intent_companion is not None and self.aol_reconciled_sources else {}
+      reconciled_pairs = self._reconciled_input_pairs(intent_companion)
       reconciled_epoch = intent_companion.integrity_epoch if intent_companion is not None else -1
       source_pair = intent_companion.samples.get(self.aol_car_state_log_ns) if intent_companion is not None else None
       verified = intent_companion.verified_sm_projection if intent_companion is not None else None
@@ -2320,15 +2343,18 @@ class SelfdriveD:
         not self.events.contains(ET.OVERRIDE_LONGITUDINAL)))
       if not hasattr(self, 'aol_transport_pause'):
         self.aol_transport_pause = TransportPause(self.CP, self.aol_session_id)
+      current_cp_identity = (self._startup_cp_identity if self.CP is getattr(self, '_startup_cp', None) else cp_identity(self.CP))
+      model_ready = bool(self.sm.all_checks(['modelV2', 'extrinsicsCalibration']) and
+                         self.sm['extrinsicsCalibration'].calStatus == log.ExtrinsicsCalibration.Status.calibrated)
       pause, upgraded = self.aol_transport_pause.observe(
+        current_cp_identity=current_cp_identity,
         cp=self.CP, session=self.aol_session_id, sm=self.sm, cs=CS, native=native, now_ns=now_ns,
         companion=getattr(self, 'aol_intent_companion', None), previous_intent=previous_intent, intent=intent,
         expired_healthy_source=getattr(self, 'aol_expired_healthy_source', False),
         previously_active=previous.lateral_active, hard_fault=bool(
           self.aol_selected_pair_future or self.aol_authority_lost or lost_active_aol or lost_permission or aol_immediate_disable or
           any(event.softDisable and event.name not in LONGITUDINAL_ONLY_EVENTS for event in self.events.to_msg())),
-        model_ready=bool(self.sm.all_checks(['modelV2', 'extrinsicsCalibration']) and
-          self.sm['extrinsicsCalibration'].calStatus == log.ExtrinsicsCalibration.Status.calibrated),
+        model_ready=model_ready,
         user_disable=self.events.contains(ET.USER_DISABLE))
       if source_current:
         self.observe_ordinary_source_metadata(CS, intent, self.aol_transport_pause.observed_native, now_ns)
@@ -2348,10 +2374,10 @@ class SelfdriveD:
         source_expiry_events.add(EventName.commIssue)
         availability_events += source_expiry_events.to_msg()
       availability = self.aol_availability_pause.observe(
+        current_cp_identity=current_cp_identity,
         cp=self.CP, session=self.aol_session_id, sm=self.sm, cs=CS, native=native, now_ns=now_ns,
         companion=intent_companion, intent=intent if intent is not None else retained_intent, events=availability_events,
-        model_ready=bool(self.sm.all_checks(['modelV2', 'extrinsicsCalibration']) and
-          self.sm['extrinsicsCalibration'].calStatus == log.ExtrinsicsCalibration.Status.calibrated),
+        model_ready=model_ready,
         source_current=source_current, source_expired=publication_expiry, prior_lateral_active=previous.lateral_active,
         hard_fault=bool(self.aol_selected_pair_future or self.aol_authority_lost or lost_active_aol or
           lost_companion and not publication_expiry or lost_permission or upgraded),

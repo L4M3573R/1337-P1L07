@@ -35,16 +35,16 @@ def driving_mode_label(state) -> str | None:
         return None  # not reported between planner updates
       # Disengaged, nothing is reported and nothing switches by itself: the flag is the driver's choice.
       experimental = getattr(state, 'experimental_enabled', None)
-      return None if not isinstance(experimental, bool) else 'Experimental Mode' if experimental else 'Chill Mode'
+      return None if not isinstance(experimental, bool) else 'End to End' if experimental else 'Chill Mode'
     if effective.reason == 'manual_experimental':
-      return 'Experimental Mode'
+      return 'End to End'
     if effective.reason == 'manual_chill':
       return 'Chill Mode'
     return 'Conditional Experimental' if choice is ModeChoice.CEM else 'Conditional Chill'
   experimental = getattr(state, 'experimental_enabled', None)
   if not isinstance(experimental, bool):
     return None
-  return 'Experimental Mode' if experimental else 'Chill Mode'
+  return 'End to End' if experimental else 'Chill Mode'
 
 
 def certificate_notice(days_left: int | None) -> str:
@@ -221,8 +221,8 @@ class ProjectionOnroad:
       from openpilot.starpilot.ui.onroad_state import OnroadInput
       def emit_slc(request) -> None:
         self.slc_action(request)
-      self._slc_input = OnroadInput(emit_slc, native.profile.LARGE, slop=30)
-      self.onroad.pressed_action = lambda: self._slc_input.pressed_action
+      slc_input = self._slc_input = OnroadInput(emit_slc, native.profile.LARGE, slop=30)
+      self.onroad.pressed_action = lambda: slc_input.pressed_action
       self.pip = None
       self._pip_saved = None
       self._pip_read_ns = None
@@ -281,13 +281,11 @@ class ProjectionOnroad:
     self.onroad.close()
 
   def _camera_layer(self, rect, state):
-    # The car screen's own lead choices; without them the marker stays off rather than following the comma.
-    appearance = getattr(state, 'appearance', None)
-    lead_display = ((appearance.show_lead_indicator, int(appearance.lead_info_mode), appearance.lead_info_metric)
-                    if appearance is not None else (False, 0, None))
+    from openpilot.starpilot.ui.path_markers import path_markers
+    # The car screen's own lead choices; without them the markers stay off rather than following the comma.
     self.camera.render_camera_model_layer(rect, camera_view=state.appearance.camera_view,
                                           reverse_driver=state.reverse_driver_camera,
-                                          road_style=state.customization['roadColors']['large'], lead_display=lead_display)
+                                          road_style=state.customization['roadColors']['large'], markers=path_markers(state))
     # The camera can switch narrow/wide while rendering. Pace the stream actually
     # drawn, not the previous selection (whose next frame may arrive later).
     self.camera_stream = self.camera.stream_type
@@ -379,7 +377,7 @@ class ProjectionOnroad:
     placed = self._map_placement()
     if self.map is not None and placed is None:
       self._release_map()
-    if self.map is None or placed is None or not self.native.ui_state.started:
+    if self.map is None or self.map_feed is None or placed is None or not self.native.ui_state.started:
       return
     self._map_lease.touch()
     document = self.favorites.document if self.favorites is not None else None
@@ -400,6 +398,8 @@ class ProjectionOnroad:
 
   def _pip_layer(self, rect, state, *, submit=None):
     """Shared camera crops, with Android Auto's own blind-spot trigger and placements."""
+    if self.pip is None:
+      return
     native = self.native
     now_ns = time.monotonic_ns()
     if self._pip_read_ns is None or not 0 <= now_ns - self._pip_read_ns < 1_000_000_000:

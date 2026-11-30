@@ -176,9 +176,10 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
       if log_relay_stager_source is None:
         from openpilot.starpilot.galaxy.controller_diagnostics import controller_capture
         from openpilot.starpilot.galaxy.log_relay_stage import LogRelayStager
+        from openpilot.starpilot.galaxy.starport_send import device_summary, with_summary
         source = starport_logs()
         log_relay_stager_source = LogRelayStager(
-          source.bundle,
+          with_summary(source.bundle, lambda: device_summary(source.directory)),
           lambda: base64.b64decode(connection_capture(address_source.snapshot(), configuration_allowed=configuration_allowed)['zipBase64']),
           lambda: base64.b64decode(controller_capture()['zipBase64']),
         )
@@ -207,6 +208,12 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
   simulation_busy = threading.Event()
   last_simulation = [float("-inf")]
   notification_owner = notifications
+
+  def get_notification_owner() -> NotificationOwner:
+    if notification_owner is None:
+      raise NotificationUnavailable("Sentry notifications are unavailable")
+    return notification_owner
+
   snapshots = camera_snapshot if camera_snapshot is not None else CameraSnapshot()
   access = owner if owner is not None else default_owner()
   from openpilot.starpilot.galaxy.reverse_proxy import ReverseProxySettings
@@ -360,8 +367,13 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
     with sounds_lock:
       if sound_source is None:
         from openpilot.common.params import Params
-        authority = context_source(Params())
-        sound_source = SoundDownloads(parked=authority.parked)
+        from openpilot.starpilot.audio.sound_pack import read_selection
+        params = Params()
+        authority = context_source(params)
+        def selection():
+          _, selected, readable = read_selection(params)
+          return selected if readable else None
+        sound_source = SoundDownloads(parked=authority.parked, selection=selection)
         server.sound_authority = authority
       server.sound_source = sound_source
       return sound_source
@@ -562,14 +574,17 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
         server.vehicle_selection_source = vehicle_gateway
       return vehicle_gateway
 
-  def model_status():
+  def model_status_owner():
     nonlocal model_source
     with models_lock:
       if model_source is None:
         from openpilot.common.params import Params
         model_source = ModelStatusSource(Params())
         server.model_source = model_source
-      return model_source.json()
+      return model_source
+
+  def model_status():
+    return model_status_owner().json()
 
   def model_owner():
     nonlocal model_manager_source
@@ -586,8 +601,7 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
   def model_laboratory():
     from openpilot.starpilot.models.laboratory import ModelLaboratory
     def runtime_status(config):
-      model_status()
-      return model_source.laboratory_json(config)
+      return model_status_owner().laboratory_json(config)
     return ModelLaboratory(model_owner(), runtime_status=runtime_status)
 
   def login(password):
@@ -1475,7 +1489,7 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
         if not self.require_session():
           return
         try:
-          result = notification_owner.snapshot()
+          result = get_notification_owner().snapshot()
         except NotificationUnavailable:
           if self.require_session():
             self.json(503, {'error': 'Sentry notifications are unavailable'})
@@ -1490,7 +1504,8 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
           self.json(400, {'error': 'Choose an event image'})
           return
         try:
-          body = notification_owner.test_image(parts[0]) if parts[1] == 'test' else motion_events.image(parts[0], parts[1])
+          body = (get_notification_owner().test_image(parts[0]) if parts[1] == 'test'
+                  else motion_events.image(parts[0], parts[1]))
           if body is None:
             raise SentryEventsUnavailable
         except SentryEventsUnavailable:
@@ -1647,6 +1662,13 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
             self.json(401, {'error': 'Sign in to Galaxy'})
       elif path == '/api/settings/non-defaults':
         non_default_settings(self, settings_recovery)
+      elif path == '/api/settings/mode':
+        if not self.require_session():
+          return
+        try:
+          self.json(200, feature_settings().settings_mode())
+        except (OSError, RuntimeError):
+          self.json(503, {'error': 'Settings mode is unavailable'})
       elif path.startswith('/api/settings/pages/'):
         if not self.require_session():
           return
@@ -1768,7 +1790,8 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
           self.json(404, {'error': 'Not found'})
         return
       if path not in ('/api/companion/uplink', '/api/companion/settings', '/api/companion/location',
-                      '/api/connect/proxy', '/api/connect/provider', '/api/auth/login', '/api/auth/logout', '/api/settings/preview', '/api/settings/confirm',
+                      '/api/connect/proxy', '/api/connect/provider', '/api/auth/login', '/api/auth/logout',
+                      '/api/settings/preview', '/api/settings/confirm', '/api/settings/mode',
                       '/api/settings/recovery/preview', '/api/settings/recovery/confirm',
                       '/api/settings/flm-backup/preview', '/api/settings/flm-backup/confirm',
                       '/api/settings/flm-finding/accept',
@@ -1787,7 +1810,7 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                       '/api/models/active', '/api/models/preferences', '/api/models/download', '/api/models/download_all',
                       '/api/models/cancel', '/api/models/delete', '/api/models/refresh_manifest', '/api/models/jetlink',
                       '/api/models/laboratory', '/api/models/laboratory/download', '/api/models/laboratory/delete',
-                      '/api/sounds/preview', '/api/sounds/download', '/api/sounds/cancel', '/api/software/action', '/api/drives/ignore',
+                      '/api/sounds/preview', '/api/sounds/download', '/api/sounds/cancel', '/api/sounds/delete', '/api/software/action', '/api/drives/ignore',
                       '/api/recordings/delete-videos', '/api/sentry/notifications', '/api/sentry/notifications/photo-test', '/api/sentry/events/delete',
                       '/api/crash-reports/delete',
                       '/api/navigation/search', '/api/navigation/action', '/api/navigation/offline', '/api/drive-state/action',
@@ -2001,7 +2024,7 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
 
         try:
           photo = snapshots.capture(payload['camera'], permitted=permitted, parked=True)
-          notification_owner.photo_test(payload['id'], payload['camera'], photo, permitted=permitted)
+          get_notification_owner().photo_test(payload['id'], payload['camera'], photo, permitted=permitted)
         except (SnapshotDenied, PermissionError):
           if self.require_session():
             self.json(409, {'error': 'Park the car before sending a photo test'})
@@ -2044,7 +2067,7 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
 
               def capture_simulation():
                 try:
-                  record_motion_event(notification_owner.store, snapshots, 'warning', time.monotonic_ns(),
+                  record_motion_event(get_notification_owner().store, snapshots, 'warning', time.monotonic_ns(),
                                       permitted, simulated=True)
                 except SnapshotDenied:
                   pass
@@ -2060,9 +2083,9 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                 simulation_busy.clear()
                 raise NotificationUnavailable("Could not start Sentry simulation") from error
               last_simulation[0] = clock()
-              result = notification_owner.snapshot()
+              result = get_notification_owner().snapshot()
           else:
-            result = notification_owner.action(payload, permitted=lambda: self.settings_session() == identity)
+            result = get_notification_owner().action(payload, permitted=lambda: self.settings_session() == identity)
         except LookupError:
           self.json(404, {'error': 'Phone subscription not found'})
         except ValueError as error:
@@ -3162,6 +3185,13 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                 raise SettingsChanged('Session changed')
               result = settings_recovery().confirm(payload['intent'], *identity,
                                                    session_valid=lambda: self.settings_session() == identity)
+          elif path == '/api/settings/mode':
+            if type(payload) is not dict or set(payload) != {'mode'} or payload['mode'] not in ('simple', 'advanced'):
+              raise ValueError('Invalid settings mode')
+            with effect_lock:
+              if self.settings_session() != identity:
+                raise SettingsChanged('Session changed')
+              result = feature_settings().settings_mode(payload['mode'], authorized=lambda: self.settings_session() == identity)
           elif path == '/api/settings/reset-default':
             if not isinstance(payload, dict) or set(payload) != {'view', 'row'} or \
                not isinstance(payload['view'], str) or len(payload['view']) > 64 or type(payload['row']) is not int:

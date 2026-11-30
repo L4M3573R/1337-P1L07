@@ -186,7 +186,9 @@ class TestController:
     CarInterface = interfaces[CAR.HYUNDAI_ELANTRA_HEV_2024]
     CP = CarInterface.get_non_essential_params(CAR.HYUNDAI_ELANTRA_HEV_2024)
     self.CI, self.VM = CarInterface(CP), VehicleModel(CP)
-    self.lac = LatControlTorque(CP.as_reader(), self.CI, DT_CTRL)
+    # NNLC feeds the standard torque controller. Upstream's default for this car is the StarPilot controller again
+    # (2026-11-30 merge); the comma has "standard" saved for it (LateralControllerSelection), which is what runs.
+    self.lac = LatControlTorque(CP.as_reader(), self.CI, DT_CTRL, controller_mode='standard')
     self.CS = car.CarState.new_message(vEgo=25.0)
     self.params = log.VehicleParameters.new_message()
 

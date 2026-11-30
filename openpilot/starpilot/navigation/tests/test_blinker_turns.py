@@ -22,7 +22,7 @@ def turn_case(tmp_path):
   cp = structs.CarParams.new_message(carFingerprint='real', brand='hyundai', steerControlType='torque')
   cp.safetyConfigs = [structs.CarParams.SafetyConfig.new_message(safetyModel='hyundai')]
   params.put(KEY, to_value(replace(LaneChangePolicy(), turn_signal_guidance=True)), block=True)
-  params.put_bool('AutomaticTurnInitiation', True)   # upstream 2026-11-20: automatic turns are their own opt-in
+  params.put_bool('AutomaticTurnInitiation', True, block=True)   # block: an unfinished write made this fixture flaky; upstream 2026-11-20: automatic turns are their own opt-in
   class SM(dict):
     valid = dict.fromkeys(('carState', 'carControl', 'deviceState', 'longitudinalPlan'), True)
     alive = dict(valid)
@@ -360,7 +360,7 @@ def test_automatic_turns_off_steers_no_turn_but_the_shadow_log_still_runs(monkey
   from openpilot.starpilot.navigation.intent import TurnIntent
   from openpilot.starpilot.navigation.tests.test_signal_guidance import select
   params, cp, sm = turn_case
-  params.put_bool('AutomaticTurnInitiation', False)   # upstream's opt-in (2026-11-20), default off
+  params.put_bool('AutomaticTurnInitiation', False, block=True)   # upstream's opt-in (2026-11-20), default off
   monkeypatch.setattr(bt, 'mode', lambda path=None: 'shadow')
   sm['carState'].steeringPressed, sm['carState'].steeringTorque = False, 0.0
   owner = TurnIntent(params, cp)

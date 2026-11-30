@@ -232,7 +232,7 @@ def update_curve_frame(planner: LongitudinalPlanner, sm, CP, now_ns: int, *, hos
                        event: CurveDriverEvent | None = None, lane_change_policy=None,
                        global_braking_response: str | None = None, selected_profiles=None, conditional_handoff: ConditionalHandoff | None = None,
                        lead_approach_key: LeadApproachKey | None = None, force_stop_provider=None,
-                       faster_lead_takeoff: bool = False, wheel_coast=None, experimental_speed_nudge: bool = True,
+                       faster_lead_takeoff: bool = False, wheel_coast=None, experimental_speed_nudge: bool = False,
                        efficiency_plan=None, turn_ceiling_mps: float | None = None):
   """One model cycle: MPC chooses follow time, then Curve samples and receives winner feedback."""
   if host is None:
@@ -445,7 +445,7 @@ def starpilot_main():
         current_start_ns = (int(sm['deviceState'].startedMonoTime)
                             if 'deviceState' in subscribed_services and sm.valid['deviceState'] and
                             sm.alive['deviceState'] and 0 < sm.logMonoTime['deviceState'] <= now_ns else 0)
-        if stop_resume_sock is not None:
+        if stop_resume_sock is not None and force_stop_owner is not None:
           collect_resume(force_stop_owner.resume, stop_resume_sock, messaging.recv_one_or_none,
                          now_ns=now_ns, drive_id=current_start_ns,
                          receive_clock=time.monotonic_ns if 'REPLAY' not in os.environ else None)
@@ -577,6 +577,10 @@ def starpilot_main():
                            if efficiency_host is not None and ('REPLAY' not in os.environ or
                                                                os.environ.get('EFFICIENCY_EXPERIMENT_REPLAY') == '1') else None)
         turn_ceiling_mps = turn_speed_host.sample(sm) if turn_speed_host is not None else None
+        speed_nudge = nudge_preferences.sample(now_ns)
+        longitudinal_planner.gentle_curve_slowdown = nudge_preferences.gentle_curve_slowdown
+        personality = "traffic" if traffic_mode is True else str(sm["selfdriveState"].personality)
+        longitudinal_planner.personality_boost_scale = nudge_preferences.boost_scales.get(personality, 1.0)
         curve_result = update_curve_frame(longitudinal_planner, sm, CP, now_ns, host=curve_host,
                                           cruise_ceiling=cruise_ceiling,
                                           profile_tuning=profile_tuning,
@@ -586,7 +590,7 @@ def starpilot_main():
                                           lead_approach_key=lead_approach_key, force_stop_provider=force_stop_provider,
                                           drive_id=current_start_ns, event=curve_event,
                                           faster_lead_takeoff=faster_lead_takeoff, wheel_coast=(wheel_coast, params),
-                                          experimental_speed_nudge=nudge_preferences.sample(now_ns),
+                                          experimental_speed_nudge=speed_nudge,
                                           efficiency_plan=efficiency_plan, turn_ceiling_mps=turn_ceiling_mps)
         if curve_preferences is not None and curve_host is not None and curve_result is not None:
           curve_preferences.persist(curve_host, curve_result, now_ns)

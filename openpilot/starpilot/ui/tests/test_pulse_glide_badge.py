@@ -5,7 +5,9 @@ from openpilot.starpilot.ui.runtime_snapshot import pulse_glide_badge
 
 
 def plan(enabled=True, phase='off', hill=False):
-  return NS(pulseGlideEnabled=enabled, pulseGlidePhase=phase, pulseGlideHillPaused=hill)
+  # the same message also carries the Force Stop state the screen reads (upstream, 2026-11)
+  return NS(pulseGlideEnabled=enabled, pulseGlidePhase=phase, pulseGlideHillPaused=hill,
+            forceStopBraking=False, forceStopHolding=False)
 
 
 def test_badge_follows_the_planner():

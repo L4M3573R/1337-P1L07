@@ -13,7 +13,11 @@ test('reporter can add details and staff get a private action menu',async()=>{
   assert.equal((await (await caseInteraction(interaction('menu','2'),env)).json()).data.components[0].components.length,1);
   const menu=await (await caseInteraction(interaction('menu','3'),env)).json();
   assert.equal(menu.data.flags,32832);
-  assert.deepEqual(menu.data.components[0].components[1].components[0].options.slice(0,3).map(o=>o.value),['tags','working','assign']);
+  const picker=menu.data.components[0].components[1].components[0];
+  assert.equal(picker.type,3);
+  assert.deepEqual(picker.options.slice(0,3).map(o=>o.value),['tags','working','assign']);
+  assert.equal(new Set(picker.options.map(o=>o.value)).size,20);
+  for(const option of picker.options) assert.ok(option.label && option.emoji.name && option.description.length <= 100 && option.description.length > 0);
   assert.match((await (await caseInteraction(interaction('priority:5','2'),env)).json()).data.components[0].components[0].content,/original/);
 });
 test('priority is stored on the verified ticket and a repeated interaction posts once',async()=>{
@@ -86,7 +90,13 @@ test('closing archives after the status card and reopening restores the same thr
   const store={get:k=>data.get(k),put:(k,v)=>data.set(k,v),transaction:fn=>fn(store)};
   const thread={id:'4',type:11,parent_id:supportForum,applied_tags:['42','1565236988913913887'],thread_metadata:{archived:false}};
   const events=[];
+  let unfollowStatus=204;
   t.mock.method(globalThis,'fetch',async(url,options)=>{
+    if(options.method==='DELETE'){
+      assert.equal(url,'https://discord.com/api/v10/channels/4/thread-members/3');
+      events.push('unfollow closer');
+      return new Response(null,{status:unfollowStatus});
+    }
     if(options.method==='PATCH'){
       const patch=JSON.parse(options.body);
       if(patch.applied_tags)thread.applied_tags=patch.applied_tags;
@@ -101,10 +111,18 @@ test('closing archives after the status card and reopening restores the same thr
   });
   const act=(action,value,id)=>caseAction(store,env,{channel:'4',user:'1',platform:'ios',actor:'3',action,value,interaction:id});
   await act('status','Closed','1');
-  assert.deepEqual(events,[{applied_tags:['42','1565237052524466207']},0x3498db,{archived:true}]);
+  assert.deepEqual(events,[{applied_tags:['42','1565237052524466207']},0x3498db,'unfollow closer',{archived:true}]);
   assert.match((await (await act('working',null,'2')).json()).message,/closed or archived/);
   await act('status','Open','3');
-  assert.deepEqual(events.slice(3),[{applied_tags:['42','1565236988913913887'],archived:false},0xe74c3c]);
+  assert.deepEqual(events.slice(4),[{applied_tags:['42','1565236988913913887'],archived:false},0xe74c3c]);
+  unfollowStatus=403;
+  assert.match((await (await act('status','Closed','4')).json()).message,/archived.*could not unfollow you/);
+  assert.equal(thread.thread_metadata.archived,true);
+  await act('status','Open','5');
+  events.length=0;
+  await caseAction(store,env,{channel:'4',user:'1',platform:'ios',actor:'1',action:'fulfilled',interaction:'6'});
+  assert.equal(events.includes('unfollow closer'),false);
+  assert.equal(thread.thread_metadata.archived,true);
 });
 
 test('the overview is staff-only and reads archived tickets without posting',async t=>{
@@ -202,10 +220,11 @@ test('a renamed, previously moved ticket opens its private menu even without Dis
     assert.ok(url.endsWith('/messages/@original'));
     const card=JSON.parse(o.body);
     assert.ok(card.flags & 64);
-    assert.ok(JSON.stringify(card).includes('case:'+reporter+':ios:pick:'+channel));
+    assert.ok(JSON.stringify(card).includes('case:'+reporter+':ios:'+(i.data?'appTesting':'pick')+':'+channel));
     return Response.json({});
   });
   for(let n=0;n<2;n++){
+    if(n===1)i.data={name:'test-app'};
     let done;
     assert.equal((await privateStaffCommand(i,runtime,{waitUntil:p=>{done=p;}}).json()).data.flags,64);
     await done;
@@ -268,14 +287,32 @@ test('comma testing adds the official branch instruction only to the comma testi
   });
   const records=new Map([['thread:4',{platform:'ios'}]]);
   const store={get:k=>records.get(k),put:(k,v)=>records.set(k,v),transaction:fn=>fn(store)};
-  for(const selected of ['testing','commaTesting']){
+  for(const selected of ['testing','commaTesting','appTesting']){
     const pick=interaction('pick:4','3');
     pick.data.values=[selected];
     const modal=(await (await caseInteraction(pick,env)).json()).data;
     assert.equal(modal.custom_id,'case:1:ios:'+selected+':4');
-    await caseAction(store,env,{action:'testing',commaTesting:selected==='commaTesting',platform:'ios',channel:'4',user:'1',actor:'3',value:'Verify the fix.',build:'2.0 (332)',interaction:selected});
+    await caseAction(store,env,{action:'testing',commaTesting:selected==='commaTesting',appTesting:selected==='appTesting',platform:'ios',channel:'4',user:'1',actor:'3',value:'Verify the fix.',build:'2.0 (332)',interaction:selected});
+    const sections=posts.at(-1).components.find(c=>c.type===17).components;
+    assert.equal(sections[1].type,14);
+    assert.equal(sections[2].content,'**Message from <@3>**\nVerify the fix.');
+    assert.equal(sections[3].type,14);
     const card=JSON.stringify(posts.at(-1));
+    assert.equal(card.includes('https://testflight.apple.com/join/nfUDuEm4'),selected==='appTesting');
     assert.equal(card.includes(updateComma),selected==='commaTesting');
-    assert.ok(card.includes('2.0 (332)'));
+    assert.equal(card.includes('2.0 (332)'),selected!=='appTesting');
   }
+});
+
+test('Android beta request links the group and Play opt-in and asks for fresh app logs',async t=>{
+  let posted;
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    if(options.method==='POST'){posted=options.body;return Response.json({id:'8'});}
+    return Response.json({id:'4',type:11,parent_id:supportForum,applied_tags:[]});
+  });
+  const records=new Map([['thread:4',{platform:'android'}]]);
+  const store={get:k=>records.get(k),put:(k,v)=>records.set(k,v),transaction:fn=>fn(store)};
+  await caseAction(store,env,{action:'testing',appTesting:true,platform:'android',channel:'4',user:'1',actor:'3',interaction:'android-beta'});
+  for(const text of ['groups.google.com/g/galaxy-starpilot-android-beta','play.google.com/apps/testing/com.starpilot.galaxy','Debugging options','fresh app logs','existing ticket'])assert.ok(posted.includes(text));
+  assert.doesNotMatch(posted,/TestFlight|build number/i);
 });
