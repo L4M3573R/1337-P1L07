@@ -83,7 +83,7 @@ class TestStopDetector(unittest.TestCase):
   def test_speed_dependent_light_boost_and_cap_match_stop_horizon(self):
     # Below35mph: model seconds unchanged. Above45mph:1.2x, capped9s.
     for mph, seconds, adjusted in ((25., 8., 8.), (35., 8., 8.), (40., 8., 8.5),
-                                   (45., 8., 9.), (60., 5., 6.), (75., 10., 9.)):
+                                   (45., 8., 9.), (60., 5., 6.), (64., 10., 9.)):
       with self.subTest(mph=mph, seconds=seconds):
         threshold = mph * .44704 * adjusted
         below = StopLightDetector().step(frame(0, speed=mph * .44704, horizon=threshold - 2.501, model_time=seconds))
@@ -147,7 +147,7 @@ class TestStopDetector(unittest.TestCase):
     self.assertTrue(detector.committed)
     for tick in range(26, 50):
       detector.step(frame(tick))
-    high = detector.step(frame(50, speed=34.0))
+    high = detector.step(frame(50, speed=34.0))  # past NO_LIGHT_ABOVE_MPH: the committed stop still holds
     self.assertTrue(high.light_detected)
     unknown = detector.step(replace(frame(51), traffic_mode=None))
     self.assertIsNone(unknown.light_detected)
@@ -234,3 +234,46 @@ class StopPointLeadTests(unittest.TestCase):
 
   def test_no_lead_baseline_detects(self):
     self.assertTrue(self.detected_after(StopLead(False)))
+
+
+class TestHighwayPhantomStop(unittest.TestCase):
+  """2026-11-25 seg 37: a 10% slowdown in the model's plan at 74.7 mph during a lane change became a hard stop."""
+  MPH = 0.44704
+
+  def _run(self, mph, horizon_frac, **kw):
+    detector = StopLightDetector()
+    speed = mph * self.MPH
+    result = None
+    for tick in range(40):
+      result = detector.step(frame(tick, speed=speed, horizon=speed * 9.0 * horizon_frac, model_time=7.7, **kw))
+    return detector, result
+
+  def test_highway_speed_slowdown_is_not_a_light(self):
+    detector, result = self._run(74.7, 0.88)
+    self.assertFalse(result.light_detected)
+    self.assertFalse(detector.committed)
+
+  def test_light_still_detected_at_a_light_road_speed(self):
+    detector, result = self._run(55.0, 0.88)
+    self.assertTrue(result.light_detected)
+
+  def test_lane_change_at_speed_is_not_an_approach(self):
+    for side in ({'left': True}, {'right': True}):
+      with self.subTest(**side):
+        detector, result = self._run(58.0, 0.88, **side)
+        self.assertFalse(result.light_detected)
+        self.assertFalse(detector.committed)
+
+  def test_blinker_below_lane_change_speed_still_detects(self):
+    detector, result = self._run(35.0, 0.5, left=True)
+    self.assertTrue(result.light_detected)
+
+  def test_hazards_do_not_count_as_a_lane_change(self):
+    detector, result = self._run(55.0, 0.88, left=True, right=True)
+    self.assertTrue(result.light_detected)
+
+  def test_committed_stop_survives_a_lane_change_into_the_turn_lane(self):
+    detector, result = self._run(50.0, 0.6)
+    self.assertTrue(detector.committed)
+    held = detector.step(frame(40, speed=50.0 * self.MPH, horizon=50.0 * self.MPH * 9.0 * 0.6 - 30, model_time=7.7, left=True))
+    self.assertTrue(held.light_detected)

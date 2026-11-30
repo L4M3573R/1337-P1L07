@@ -40,6 +40,12 @@ LEAD_LAUNCH_MAX_M = 25.0  # the car we stopped behind; a car far ahead (through 
 # after a second out of sight. A car that turns into the lane from the cross street was never stopped ahead.
 OWN_LEAD_MAX_JUMP_M = 2.0
 OWN_LEAD_FORGET_S = 1.0
+# 1337 (2026-11-25, drive 000000f4 seg 37): at 74.7 mph during a lane change the model eased its 10 s plan toward
+# 44 mph (no stop, shouldStop False); horizon < speed * 9 s read that 10% slowdown as a light, CEM committed a stop
+# 265 m out and braked at -3.3 m/s^2. Upstream only skips lights above 75 mph. No road here has a light at 65+ mph,
+# and a lane change at speed is not an approach to a light.
+NO_LIGHT_ABOVE_MPH = 65.0
+LANE_CHANGE_NO_LIGHT_MPH = 45.0
 
 
 @dataclass(frozen=True)
@@ -399,7 +405,8 @@ class StopLightDetector:
     if turn_scene is None:
       self.invalidate()
       return unknown
-    if turn_scene or frame.traffic_mode or speed * MPS_TO_MPH > 75.0:
+    lane_change = (frame.left_blinker != frame.right_blinker) and speed * MPS_TO_MPH >= LANE_CHANGE_NO_LIGHT_MPH
+    if turn_scene or frame.traffic_mode or lane_change or speed * MPS_TO_MPH > NO_LIGHT_ABOVE_MPH:
       self._reset_light()
       self._commit(frame, horizon, horizon < FROZEN_RAW_STOP_DISTANCE_M, False, dt)
       self.light_detected = self.committed
