@@ -25,6 +25,9 @@ OPENDBC = 'opendbc_repo/opendbc/'
 
 # (feature, [(file, regex that must match)], [test paths])
 FEATURES = [
+  ('OS images download from the home Unraid box first, upstream servers as fallbacks',
+   [('scripts/agnos_mirror.py', r'MIRROR = '), ('openpilot/common/hardware/comma/agnos.json', r'"url": "http://100\.127\.177\.42:8791/system-')],
+   ['openpilot/common/hardware/comma/tests/test_agnos_mirror.py']),
   ('Elantra Hybrid 2024 alpha long in classic long AOL',
    [(OPENDBC + 'car/hyundai/classic_long_aol.py', r'ELANTRA_HEV_2024'),
     (OPENDBC + 'safety/modes/hyundai_classic_non_scc_aol.h', r'.')],

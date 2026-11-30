@@ -28,6 +28,9 @@ feature. `scripts/check_1337.py` checks the same list automatically.
    verify the receipt (`valid_receipt(...)`) before pushing.
 7. `.venv/bin/python scripts/check_1337.py --tests`: every anchor present, every feature's tests passing.
 8. Note an AGNOS bump in `launch_env.sh` (`AGNOS_VERSION`): the comma updates its OS on install (extra reboots).
+   When `agnos.json` changed: take upstream's file in the conflict, then run `scripts/agnos_mirror.py` (copies the
+   new images to Unraid, verifies their hashes, puts Unraid first and upstream's servers as fallbacks) before the
+   merge commit. `scripts/agnos_mirror.py --check` must exit 0.
 9. Push, then install on the comma (force Offroad, `kill -HUP` updated, wait for staging, reboot).
 
 ### Known test failures that are not merge damage
