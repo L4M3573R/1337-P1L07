@@ -196,7 +196,10 @@ class ExperimentHost:
   def sample(self, sm, wheel_coast, *, drive, force_stop_forcing: bool, stop_distance_m: float | None = None) -> Plan | None:
     """The plan for this cycle, or None when experiments are off or cannot run."""
     try:
-      if drive != self.drive:
+      # the drive's id is deviceState's start time, which plannerd reports as 0 whenever that message is late or
+      # invalid for a cycle. That is the same drive: starting over there lost the time already spent and forgot
+      # that an experiment had switched Pulse and Glide on, so nothing switched it off again (2026-12-02 review).
+      if drive != self.drive and (drive or self.drive is None):
         self._new_drive(drive)
       if not self.enabled:
         return None

@@ -159,3 +159,14 @@ def test_coolant_warm_and_cold_edges():
                         (200.0, True), (49.0, False), (None, False)):
     h.observe_coolant(reading)
     assert h.engine_warm is warm, reading
+
+
+def test_a_missing_drive_id_for_a_cycle_is_still_the_same_drive(tmp_path):
+  # plannerd passes 0 while deviceState is late: the host must not start over (and forget it switched P&G on)
+  h = host(tmp_path)
+  assert h.sample(sm(), NS(owner=Owner()), drive=7, force_stop_forcing=False) is not None or h.drive == 7
+  exp = h.exp
+  h.sample(sm(), NS(owner=Owner()), drive=0, force_stop_forcing=False)
+  assert h.drive == 7 and h.exp is exp
+  h.sample(sm(), NS(owner=Owner()), drive=8, force_stop_forcing=False)      # a real new drive still starts over
+  assert h.drive == 8 and h.exp is not exp
