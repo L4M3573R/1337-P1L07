@@ -181,6 +181,100 @@ class TestTrial:
       os.chmod(tmp_path, 0o700)
 
 
+class TestNewModelAgainstTheProvenOne:
+  """2026-12-02: a new model is tried against the personal model that is on, never against standard steering."""
+
+  def write(self, root, mode='trial', new_sha=None, base_sha=None, base_doc=None):
+    (root / 'models').mkdir(parents=True, exist_ok=True)
+    new, base = root / 'models' / 'new.json', root / 'models' / 'proven.json'
+    new.write_text(json.dumps(model_doc(seed=5)))
+    base.write_text(base_doc if base_doc is not None else json.dumps(model_doc(seed=1)))
+    shas = hashlib.sha256(new.read_bytes()).hexdigest(), hashlib.sha256(base.read_bytes()).hexdigest()
+    (root / 'config.json').write_text(json.dumps({
+      'version': 1, 'mode': mode, 'model': 'models/new.json', 'model_sha256': new_sha or shas[0],
+      'baseline_model': 'models/proven.json', 'baseline_sha256': base_sha or shas[1]}))
+    return shas
+
+  def test_drives_alternate_between_the_two_models_the_new_one_first(self, tmp_path):
+    new, proven = self.write(tmp_path)
+    choices = [trial.choose_for_drive(tmp_path) for _ in range(4)]
+    assert [c.mode for c in choices] == [trial.NNLC] * 4                      # never a standard drive
+    assert [c.side for c in choices] == ['candidate', 'baseline', 'candidate', 'baseline']
+    assert [c.model_sha256 for c in choices] == [new, proven, new, proven]
+    assert {c.reason for c in choices} == {'trial'} and [c.drive for c in choices] == [1, 2, 3, 4]
+    assert all(c.model is not None for c in choices)
+
+  def test_the_two_sides_really_are_different_models(self, tmp_path):
+    self.write(tmp_path)
+    a, b = trial.choose_for_drive(tmp_path), trial.choose_for_drive(tmp_path)
+    x = [20.0, 0.5, 0.0, 0.0] + [0.5] * 14
+    assert a.model.evaluate(x) != b.model.evaluate(x)
+
+  def test_another_new_model_starts_on_the_new_model_again(self, tmp_path):
+    self.write(tmp_path)
+    assert trial.choose_for_drive(tmp_path).side == 'candidate'
+    (tmp_path / 'models' / 'new.json').write_text(json.dumps(model_doc(seed=9)))
+    sha = hashlib.sha256((tmp_path / 'models' / 'new.json').read_bytes()).hexdigest()
+    config = json.loads((tmp_path / 'config.json').read_text())
+    (tmp_path / 'config.json').write_text(json.dumps({**config, 'model_sha256': sha}))
+    assert trial.choose_for_drive(tmp_path).side == 'candidate'
+
+  def test_a_bad_new_model_means_the_proven_model_not_standard(self, tmp_path):
+    _, proven = self.write(tmp_path, new_sha='0' * 64)
+    choice = trial.choose_for_drive(tmp_path)
+    assert (choice.mode, choice.side, choice.model_sha256) == (trial.NNLC, 'baseline', proven)
+    assert choice.reason == 'new model checksum mismatch'                    # not 'trial': the trainer does not count it
+
+  def test_a_bad_proven_model_means_standard(self, tmp_path):
+    self.write(tmp_path, base_sha='0' * 64)
+    choice = trial.choose_for_drive(tmp_path)
+    assert (choice.mode, choice.reason, choice.model) == (trial.STANDARD, 'baseline: model checksum mismatch', None)
+    self.write(tmp_path, base_doc='not json')
+    assert trial.choose_for_drive(tmp_path).reason == 'baseline: model unreadable'
+    config = json.loads((tmp_path / 'config.json').read_text())
+    del config['baseline_model']                                             # half a baseline is no baseline
+    (tmp_path / 'config.json').write_text(json.dumps(config))
+    assert trial.choose_for_drive(tmp_path).reason == 'baseline: bad model reference'
+
+  def test_the_drivers_on_is_the_proven_model_and_leaves_the_trial_alone(self, tmp_path):
+    new, proven = self.write(tmp_path)
+    assert trial.choose_for_drive(tmp_path).model_sha256 == new               # trial drive 1
+    (tmp_path / 'user.json').write_text(json.dumps({'version': 1, 'mode': 'on'}))
+    choices = [trial.choose_for_drive(tmp_path) for _ in range(3)]
+    assert {(c.reason, c.model_sha256, c.drive) for c in choices} == {('driver chose on', proven, 0)}
+    (tmp_path / 'user.json').write_text(json.dumps({'version': 1, 'mode': 'off'}))
+    assert trial.choose_for_drive(tmp_path).mode == trial.STANDARD
+    (tmp_path / 'user.json').write_text(json.dumps({'version': 1, 'mode': 'auto'}))
+    assert trial.choose_for_drive(tmp_path).model_sha256 == proven            # the trial resumes at drive 2
+
+  def test_after_the_trial_on_means_the_winner_every_drive(self, tmp_path):
+    new, proven = self.write(tmp_path)
+    trial.choose_for_drive(tmp_path)
+    (tmp_path / 'config.json').write_text(json.dumps({'version': 1, 'mode': 'on', 'model': 'models/new.json', 'model_sha256': new}))
+    assert {(c.mode, c.reason, c.model_sha256, c.side) for c in (trial.choose_for_drive(tmp_path) for _ in range(3))} == \
+           {(trial.NNLC, 'on', new, '')}
+
+  def test_a_baseline_is_only_read_in_a_trial(self, tmp_path):
+    new, _ = self.write(tmp_path, mode='on', base_sha='0' * 64)                # stale keys next to "on": ignored
+    assert (trial.choose_for_drive(tmp_path).reason, trial.choose_for_drive(tmp_path).model_sha256) == ('on', new)
+
+  def test_a_trial_against_standard_after_one_against_a_model_starts_fresh(self, tmp_path):
+    new, _ = self.write(tmp_path)
+    trial.choose_for_drive(tmp_path)                                          # last choice: nnlc (the new model)
+    (tmp_path / 'config.json').write_text(json.dumps({'version': 1, 'mode': 'trial', 'model': 'models/new.json', 'model_sha256': new}))
+    assert [trial.choose_for_drive(tmp_path).mode for _ in range(2)] == [trial.NNLC, trial.STANDARD]
+
+  @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores directory permissions')
+  def test_unwritable_state_is_the_proven_model(self, tmp_path):
+    _, proven = self.write(tmp_path)
+    os.chmod(tmp_path, 0o500)
+    try:
+      choice = trial.choose_for_drive(tmp_path)
+      assert (choice.mode, choice.reason, choice.model_sha256) == (trial.NNLC, 'state not writable', proven)
+    finally:
+      os.chmod(tmp_path, 0o700)
+
+
 class TestController:
   def setup(self):
     CarInterface = interfaces[CAR.HYUNDAI_ELANTRA_HEV_2024]

@@ -384,7 +384,7 @@ class Controls:
 
       choice = choose_for_drive()
       self._nnlc_event = {'mode': choice.mode, 'reason': choice.reason, 'model_sha256': choice.model_sha256,
-                          'drive': choice.drive}
+                          'drive': choice.drive, 'side': choice.side}
       self._nnlc_logged = time.monotonic()
       cloudlog.event('starpilot_feature', feature='nnlc', **self._nnlc_event)
       if choice.mode == NNLC and choice.model is not None:

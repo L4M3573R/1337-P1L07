@@ -18,9 +18,13 @@ feedforward (friction included). The PID correction, `steer_max`, controlsd and 
 
 - `config.json`: `{"version": 1, "mode": "off" | "trial" | "on", "model": "models/<file>.json", "model_sha256": "<hex>"}`
 - `models/<file>.json`: input_size 18, output_size 1, input_mean/std, dense layers (σ hidden, identity output)
+- `config.json` for a new model on trial against the personal model that is on adds
+  `"baseline_model": "models/<file>.json", "baseline_sha256": "<hex>"`: drives then alternate new model / proven
+  model (never standard steering), the new model first; the driver's "on" means the proven model
 - `state.json`: written on the car; in `trial` drives alternate NNLC / standard, a new model starts on NNLC
 
-Each drive logs `starpilot_feature` `feature=nnlc` with the mode, reason, model checksum and drive number.
+Each drive logs `starpilot_feature` `feature=nnlc` with the mode, reason, the checksum of the model that steers,
+the drive number and, in a trial against the proven model, the side (`candidate` / `baseline`).
 
 ## Inputs (model order)
 
