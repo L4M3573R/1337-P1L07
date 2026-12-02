@@ -618,3 +618,31 @@ def test_what_was_measured_at_a_finer_step_still_moves_the_dial():
   worse = _hold_drives(random.Random(46), [(8, 0.019, 65.0)], [(8, 0.021, 65.0)])
   state, _ = el.judge_dials(worse, {}, {})
   assert state['hold|all'].center == {'d': 0.0, 'k': 1.0} and state['hold|all'].step['d'] == 1.0
+
+
+def test_a_road_class_from_one_drive_does_not_hand_the_probe_free_wins():
+  """2026-12-02: with four drives a draw of whole drives misses a class only one of them covered about a third of
+  the time; that side then read as infinite fuel and the probe 'won' the draw. Same fuel on both sides must come out
+  as no win and no sure gain."""
+  import random
+  from openpilot.starpilot.efficiency import experiment_learn as L
+  rng = random.Random(3)
+  def side(shift):
+    rows = []
+    for d in range(4):
+      for _ in range(6):
+        rows.append(L.Run(0.02 * (1 + rng.uniform(-0.02, 0.02)), 1609.344, 60.0, 'straight', None, None, d + shift, '60-70'))
+    return rows
+  center, probe = side(0), side(10)
+  # the center drove curves on one drive only, the probe on all four; fuel per mile is the same everywhere
+  center += [L.Run(0.02, 1609.344, 60.0, 'curvy', None, None, 0, '60-70') for _ in range(3)]
+  probe += [L.Run(0.02, 1609.344, 60.0, 'curvy', None, None, 10 + d, '60-70') for d in range(4)]
+  cg, cm, pg, pm, confidence, sure_gain = L._pair('cruise', center, probe, random.Random(1))
+  assert abs(cg - pg) / cg < 0.01
+  assert 0.2 < confidence < 0.8, confidence          # was about 0.65-0.7 from the free wins alone on top of chance
+  assert sure_gain < 0.05, sure_gain                 # nothing here saves 3 %
+
+
+def test_an_undecided_pair_is_never_marked_lost():
+  from openpilot.starpilot.efficiency import experiment_learn as L
+  assert L.UNDECIDED >= L.LOST_BELOW

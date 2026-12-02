@@ -500,6 +500,9 @@ def _spend_budget(results: dict, options: dict, miles_per_hour: dict[str, float]
   results['_budget'] = {'budget_min_per_hr': round(budget, 2), 'left_min_per_hr': round(left, 2)}
 
 
+UNDECIDED = 0.5   # a 'chance it saves MIN_GAIN' that neither wins nor counts as lost
+
+
 def _drive_of(r) -> int:
   return r[6] if len(r) > 6 else -1
 
@@ -536,12 +539,26 @@ def _pair(category: str, center_rows: list, probe_rows: list, rng: random.Random
   if any(_short(category, rs) for rs in (center_rows, probe_rows)):
     return None
   (cg, cm), (pg, pm) = _rates(center_rows, strata), _rates(probe_rows, strata)
-  wins = gains = 0
+  wins = gains = counted = 0
   for _ in range(RESAMPLES):
-    probe, center = _rates(_resample_drives(probe_rows, rng), strata)[0], _rates(_resample_drives(center_rows, rng), strata)[0]
+    probe_draw, center_draw = _resample_drives(probe_rows, rng), _resample_drives(center_rows, rng)
+    # A draw of whole drives can miss a road class that only one or two drives covered. Until 2026-12-02 that side
+    # then read as infinite fuel: a center without the class was an automatic win for the probe, and both without it
+    # still counted as a 3 % gain (inf <= inf * 0.97), about a third of all draws with four drives. Now each draw is
+    # compared on the classes both of its sides have, and a draw with none in common is left out.
+    have = [{_run_curve(r) for r in rs if r[1] > 0} for rs in (probe_draw, center_draw)]
+    both = {c: w for c, w in strata.items() if c in have[0] and c in have[1]}
+    if not both:
+      continue
+    total = sum(both.values())
+    both = {c: w / total for c, w in both.items()}
+    probe, center = _rates(probe_draw, both)[0], _rates(center_draw, both)[0]
+    counted += 1
     wins += probe < center
     gains += probe <= center * (1.0 - MIN_GAIN)
-  return cg, cm, pg, pm, wins / RESAMPLES, gains / RESAMPLES
+  if counted < RESAMPLES // 2:
+    return cg, cm, pg, pm, 0.0, UNDECIDED   # too few comparable draws: neither a win nor a likely loss
+  return cg, cm, pg, pm, wins / counted, gains / counted
 
 
 def judge_dials(data: dict, state: dict[str, Situation], vetoes: dict[str, int], rng: random.Random | None = None, *,
