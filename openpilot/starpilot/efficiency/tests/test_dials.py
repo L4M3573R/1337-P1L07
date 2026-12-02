@@ -352,3 +352,78 @@ def test_dial_hold_climbs_back_instead_of_flickering_at_the_dip_edge():
   assert p.accel_max == 0.0   # back within 0.2 mph of the target: the next dip starts
   p = exp.sample(Frame(3.15, set_mps - 0.5 * MPH, set_mps, True, grade=0.0))
   assert p.accel_max == 0.0   # and it dips the full allowance again, no throttle at half of it
+
+
+# ---- 2026-12-01: speed is matched too, the minimums count on what is compared, "settled" means every probe lost ----
+def _hold_drives(rng, center_runs, probe_runs, drives=5):
+  """center_runs / probe_runs: [(runs per drive, gallons per mile, mph)] for the pooled hold test."""
+  def side(variant, spec):
+    return [s for n, gal, mph in spec for s in tagged(f'hold|all|{variant}', runs(rng, n, gal, seconds_per_mile=3600.0 / mph))]
+  return el.samples([side('d0.00k1.00', center_runs) + side('d0.50k1.00', probe_runs) for _ in range(drives)])
+
+
+def _hold_state():
+  return {'hold|all': dl.Situation({'d': 0.0, 'k': 1.0}, {'d': 0.5, 'k': 0.125})}
+
+
+def _launch_state():
+  return {'launch|launch': dl.Situation({'a': 1.0}, {'a': 0.05})}
+
+
+def test_a_setting_that_just_ran_at_lower_speeds_is_not_a_saving():
+  # the same fuel at the same speed; normal driving also ran at 74 mph (dearer), the probe only at 65: 7 % "better" pooled
+  data = _hold_drives(random.Random(30), [(6, 0.019, 65.0), (2, 0.0245, 74.0)], [(8, 0.019, 65.0)])
+  center, probe = data[('hold', 'all', 'd0.00k1.00')], data[('hold', 'all', 'd0.50k1.00')]
+  assert el.gal_per_100mi(probe) < 0.95 * el.gal_per_100mi(center)
+  assert {r.speed for r in center} == {'60-70', '70+'} and {r.speed for r in probe} == {'60-70'}
+  state, report = el.judge_dials(data, _hold_state(), {}, situation_miles_per_hour={'hold|all': 30.0})
+  assert state['hold|all'].center == {'d': 0.0, 'k': 1.0} and state['hold|all'].moves == 0
+  assert report['hold|all']['probes']['d0.50k1.00'] != 'collecting' and 'moved' not in report['hold|all']['status']
+
+
+def test_a_real_saving_at_the_same_speed_still_moves_the_dial():
+  data = _hold_drives(random.Random(31), [(6, 0.019, 65.0), (2, 0.0245, 74.0)], [(8, 0.0175, 65.0)])
+  state, report = el.judge_dials(data, _hold_state(), {}, situation_miles_per_hour={'hold|all': 30.0})
+  assert state['hold|all'].center == {'d': 0.5, 'k': 1.0} and 'moved to d0.50k1.00' in report['hold|all']['status']
+
+
+def test_the_minimum_driving_counts_at_the_speeds_both_sides_drove():
+  # plenty of miles a side, but only 1.25 mi of normal driving at the probe's speed: not yet a verdict
+  data = _hold_drives(random.Random(32), [(1, 0.019, 65.0), (7, 0.0245, 74.0)], [(8, 0.015, 65.0)])
+  assert sum(r.metres for r in data[('hold', 'all', 'd0.00k1.00')]) / el.METERS_PER_MILE >= el.DIAL_MIN_MILES
+  state, report = el.judge_dials(data, _hold_state(), {})
+  assert state['hold|all'].moves == 0 and report['hold|all']['probes']['d0.50k1.00'] == 'collecting'
+
+
+def test_speed_tests_are_not_classed_by_the_speed_they_set():
+  data = _data(random.Random(10), 'u0.00', {'u1.00': (0.036, 55.6)})
+  assert {r.speed for rows in data.values() for r in rows} == {None}
+
+
+def _launch_drives(rng, probe_gal, probe_spm, spread=0.05, drives=4):
+  out = []
+  for _ in range(drives):
+    drive = []
+    for _ in range(4):   # each start: 800 m under its tag, scored over the first 400
+      drive += tagged('launch|launch|a1.00', runs(rng, 2, 0.060, seconds_per_mile=120.0, spread=spread))
+      drive += tagged('launch|launch|a0.95', runs(rng, 2, probe_gal, seconds_per_mile=probe_spm, spread=spread))
+    out.append(drive)
+  return el.samples(out)
+
+
+def test_a_start_that_measured_faster_in_traffic_banks_no_minutes():
+  state, report = el.judge_dials(_launch_drives(random.Random(33), 0.050, 100.0), _launch_state(), {})
+  assert state['launch|launch'].center == {'a': 0.95} and 'no extra time' in report['launch|launch']['status']
+  assert state['launch|launch'].cost_min_per_100mi == 0.0
+
+
+def test_a_probe_that_is_ahead_but_not_sure_is_not_called_settled():
+  for seed in range(40):
+    state, report = el.judge_dials(_launch_drives(random.Random(seed), 0.055, 120.0, spread=0.5), _launch_state(), {})
+    text = report['launch|launch']['probes']['a0.95']
+    sure = int(text.rsplit(',', 1)[1].split('%')[0])
+    if text.startswith('+') and float(text.split('%')[0]) >= 100 * el.MIN_GAIN and 5 <= sure < 95:
+      assert state['launch|launch'].moves == 0 and report['launch|launch']['status'] == 'searching'
+      break
+  else:
+    raise AssertionError('no seed gave a probe that was ahead but unsure')

@@ -38,7 +38,7 @@ import numpy as np
 
 from openpilot.starpilot.efficiency.dials import (DIALS, Situation, blocked_by_veto, decode, encode, is_dial_variant,
                                                   load_state, new_situation, state_doc, step_back, vetoed_values)
-from openpilot.starpilot.efficiency.experiment import (CATEGORIES, POOLED, POOLED_CONTEXT, TIME_BUDGET_S_PER_H, VETO_LIMIT,
+from openpilot.starpilot.efficiency.experiment import (CATEGORIES, MPH, POOLED, POOLED_CONTEXT, TIME_BUDGET_S_PER_H, VETO_LIMIT,
                                                        load_vetoes, outside_band)
 from openpilot.starpilot.efficiency.ledger import BATTERY_KWH, GAL_PER_BATTERY_KWH
 from openpilot.starpilot.efficiency.learner import REGEN_ROUND_TRIP, WHEEL_J_PER_GAL
@@ -67,6 +67,14 @@ MIN_FIT_STRETCHES = 300
 SEASON_BANDS = ((10.0, 'cold'), (22.0, 'mild'), (math.inf, 'warm'))   # outside temperature, C: upper bound, name
 STRATUM_MIN_MILES = 0.5   # a curve class counts only when every variant drove at least this much of it
 STRATUM_MIN_EPISODES = 2
+# Speed is part of the road too (2026-12-01): since the situations were pooled over every speed (11-25) a setting that
+# happened to run less at 70+ mph looked like a saving. The first dial "win" (hold d0.50: 8.5 % less fuel, 99 % sure)
+# was 2.1 % on the 60-70 mph both sides drove: the normal side had 3.2 mi at 70+ (2.44 gal/100 mi against 1.90), the
+# probe none. Steady stretches are classed by their own speed, speeding up, stops and approaches by the speed they
+# began at; a launch always begins at rest. Tests whose setting is itself a speed (SETS_SPEED, each learned per speed
+# band already) are not classed: driving slower is what they try.
+SETS_SPEED = ('cruise', 'uphill', 'downhill')
+SPEED_CLASSES = ((30.0, '<30'), (45.0, '30-45'), (60.0, '45-60'), (70.0, '60-70'), (math.inf, '70+'))   # mph: upper bound, name
 JUDGE_FROM = '20261118'  # road tests count from this drive date: the first with the zeroed pitch, veto bounds and carried budget
 MIN_GAL_PER_MINUTE = 0.02  # a minute must save at least this much fuel (~6-7 cents at $3.20/gal, ~$4 per hour of time)
 # A dial only moves on evidence from several drives, resampled drive by drive at a higher bar: stretches of one drive
@@ -91,6 +99,23 @@ class Run(NamedTuple):
   season: str | None = None
   climate: str | None = None
   drive: int = -1   # which stored drive it came from
+  speed: str | None = None   # SPEED_CLASSES name; None: not classed (launches, stretches stored without a speed)
+
+
+def speed_class(v) -> str | None:
+  """The SPEED_CLASSES name of a speed in m/s."""
+  if not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+    return None
+  return next(name for top, name in SPEED_CLASSES if v / MPH < top)
+
+
+def _stretch_speed(stretch: dict) -> float | None:
+  """A stretch's mean speed, m/s: from its recorded start and end speed, else its metres over its seconds."""
+  v0, v1 = stretch.get('v0'), stretch.get('v1')
+  if isinstance(v0, (int, float)) and isinstance(v1, (int, float)):
+    return (v0 + v1) / 2.0
+  m, dur = stretch.get('m'), stretch.get('dur')
+  return m / dur if isinstance(m, (int, float)) and isinstance(dur, (int, float)) and dur > 0 else None
 
 
 def season_of(ambient_c) -> str | None:
@@ -242,7 +267,8 @@ def samples(drives: list[list[dict]], corrections: dict | None = None,
           episode.append(nxt)
         loss = stop_loss(episode, corrections.get('pitch_zero', 0.0))
         if loss is not None and loss[1] > 0:
-          out.setdefault((category, context, variant), []).append(Run(*loss, _curve(s), run_season, s.get('climate'), drive))
+          out.setdefault((category, context, variant), []).append(
+            Run(*loss, _curve(s), run_season, s.get('climate'), drive, speed_class(s.get('v0'))))
         continue
       if category == 'approach':
         if not new_episode:
@@ -255,7 +281,8 @@ def samples(drives: list[list[dict]], corrections: dict | None = None,
             break
         loss = stop_loss(window, corrections.get('pitch_zero', 0.0), end_speed=True) if metres >= APPROACH_WINDOW_M else None
         if loss is not None:
-          out.setdefault((category, context, variant), []).append(Run(*loss, _curve(s), run_season, s.get('climate'), drive))
+          out.setdefault((category, context, variant), []).append(
+            Run(*loss, _curve(s), run_season, s.get('climate'), drive, speed_class(s.get('v0'))))
         continue
       if category in WINDOW_M:
         if not new_episode:
@@ -271,14 +298,16 @@ def samples(drives: list[list[dict]], corrections: dict | None = None,
             break
         if gal is not None and metres >= WINDOW_M[category]:
           out.setdefault((category, context, variant), []).append(
-            Run(gal, metres, seconds, _curve(s), run_season, s.get('climate'), drive))
+            Run(gal, metres, seconds, _curve(s), run_season, s.get('climate'), drive,
+                speed_class(s.get('v0')) if category == 'accelerate' else None))
       else:
         if _stretch_outside_band(category, context, s):
           continue   # stored before tests ended on leaving their band: this fuel belongs to another speed
         g, m = corrected_gal(s, corrections), s.get('m') or 0.0
         if g is not None and m > 0:
           out.setdefault((category, context, variant), []).append(
-            Run(g, m, s.get('dur') or 0.0, _curve(s), run_season, s.get('climate'), drive))
+            Run(g, m, s.get('dur') or 0.0, _curve(s), run_season, s.get('climate'), drive,
+                None if category in SETS_SPEED else speed_class(_stretch_speed(s))))
   return out
 
 
@@ -309,10 +338,12 @@ def _common_strata(category: str, rows: dict[str, list]) -> dict[str, float]:
 
 
 def _run_curve(r) -> str:
-  """The run's stratum: its curve class, and its climate band when one was recorded ('straight/heat')."""
+  """The run's stratum: its curve class, its climate band when one was recorded and its speed class when it has one
+  ('straight', 'straight/heat', 'straight/heat@60-70')."""
   curve = r[3] if len(r) > 3 else 'straight'
   climate = r[5] if len(r) > 5 else None
-  return f'{curve}/{climate}' if climate else curve
+  speed = r[7] if len(r) > 7 else None
+  return (f'{curve}/{climate}' if climate else curve) + (f'@{speed}' if speed else '')
 
 
 def _rates(rows: list, strata: dict[str, float]) -> tuple[float, float]:
@@ -455,17 +486,26 @@ def _resample_drives(rows: list, rng: random.Random) -> list:
   return [r for _ in drives for r in rng.choice(drives)]
 
 
+def _short(category: str, rows: list) -> bool:
+  """Too little driving for a dial verdict, or from fewer than DIAL_MIN_DRIVES drives."""
+  short = (len(rows) < DIAL_MIN_EPISODES if category in PER_EPISODE else
+           sum(r[1] for r in rows) / METERS_PER_MILE < DIAL_MIN_MILES)
+  return short or len({_drive_of(r) for r in rows}) < DIAL_MIN_DRIVES
+
+
 def _pair(category: str, center_rows: list, probe_rows: list, rng: random.Random):
   """(center gal, center min, probe gal, probe min per 100 mi, confidence the probe uses less) on the roads both drove,
   or None while either side is short (too little driving, or from fewer than DIAL_MIN_DRIVES drives)."""
-  for rows in (center_rows, probe_rows):
-    short = (len(rows) < DIAL_MIN_EPISODES if category in PER_EPISODE else
-             sum(r[1] for r in rows) / METERS_PER_MILE < DIAL_MIN_MILES)
-    if short or len({_drive_of(r) for r in rows}) < DIAL_MIN_DRIVES:
-      return None
+  if any(_short(category, rs) for rs in (center_rows, probe_rows)):
+    return None
   rows = {'center': center_rows, 'probe': probe_rows}
   strata = _common_strata(category, rows)
   if not strata:
+    return None
+  # the comparison only uses the roads, weather and speeds both sides drove: the minimums count there, not on driving
+  # that is left out (2026-12-01: 12 approaches a side could have been judged on the 2 and 4 that matched)
+  center_rows, probe_rows = ([r for r in rs if _run_curve(r) in strata] for rs in (center_rows, probe_rows))
+  if any(_short(category, rs) for rs in (center_rows, probe_rows)):
     return None
   (cg, cm), (pg, pm) = _rates(center_rows, strata), _rates(probe_rows, strata)
   wins = sum(_rates(_resample_drives(probe_rows, rng), strata)[0] < _rates(_resample_drives(center_rows, rng), strata)[0]
@@ -530,7 +570,10 @@ def judge_dials(data: dict, state: dict[str, Situation], vetoes: dict[str, int],
       sides = {direction for _, dial, direction in sit.probes(category) if dial == d.key}
       if sides and lost.get(d.key, set()) >= sides:
         sit.step[d.key] = max(d.finest, sit.step[d.key] / 2.0)
-    settled = all(sit.step[d.key] <= d.finest + 1e-9 for d in DIALS[category])
+    # settled: every step is at its finest and every probe lost. A probe that is ahead but not yet sure is still
+    # being searched (2026-12-01: a launch probe 13.5 % ahead at 90 % read "settled", its step starts at the finest)
+    all_lost = all(lost.get(dial, set()) >= {direction} for _, dial, direction in sit.probes(category))
+    settled = all_lost and all(sit.step[d.key] <= d.finest + 1e-9 for d in DIALS[category])
     entry['status'] = ('settled' if settled and not any(v == 'collecting' for v in entry['probes'].values())
                        else 'collecting' if not center_rows else 'searching')
   # time-free moves first, then the budget on the moves that save the most fuel per extra minute
@@ -542,7 +585,8 @@ def judge_dials(data: dict, state: dict[str, Situation], vetoes: dict[str, int],
       continue
     sit = new[key]
     sit.center = dict(decode(category, variant))
-    sit.cost_min_per_100mi += extra
+    # never below zero: a windowed start that measured "faster" in traffic must not bank minutes for a later move
+    sit.cost_min_per_100mi = max(0.0, sit.cost_min_per_100mi + extra)
     sit.moves += 1
     used += per_hr
     report[key]['status'] = (f'moved to {variant}: {100 * gain:.1f}% less fuel'
