@@ -81,7 +81,9 @@ class Shadow:
     adjust = map_target.adjustments(profile.distances, profile.curves, memory_of, profile.curvature)
     p = map_target.plan(profile.distances, profile.curvature, self.memory.comfort.comfort, adjust,
                         cap_of=self.memory.capability.cap)
-    self.live_plan, self.live_t, self.traveled = p, t, 0.0
+    # t is when the car was at the plan's start (the GPS fix the lookup used); the plan arrives later, and the
+    # first step of _live counts everything driven since (it was cut to 0.2 s: 2026-11-17 review, finding 24)
+    self.live_plan, self.live_t, self.traveled, self.live_fresh = p, t, 0.0, True
     b = p.binding
     if b is None:
       return None
@@ -112,8 +114,8 @@ class Shadow:
     if s.lat_active and not s.steering_pressed and not s.saturated:
       self.memory.capability.observe(s.v, lateral, s.torque)
     if self.live_plan is not None and s.t > self.live_t:
-      self.traveled += s.v * min(s.t - self.live_t, 0.2)
-      self.live_t = s.t
+      self.traveled += s.v * min(s.t - self.live_t, PLAN_LAG_MAX_S if getattr(self, 'live_fresh', False) else 0.2)
+      self.live_t, self.live_fresh = s.t, False
     if abs(s.curvature) < CURVE_K or s.v < CURVE_MIN_SPEED or self.live_plan is None or not len(self.live_plan.distances):
       return
     predicted = float(np.interp(self.traveled, self.live_plan.distances, self.live_plan.curvature))
@@ -155,6 +157,26 @@ class Shadow:
                    'planned_limit': slowest['limit'], 'would_have_slowed': any(x['would_slow'] for x in planned),
                    'slowest_allowed': slowest['allowed_now'], 'speed_then': slowest['speed']})
     return line
+
+
+PLAN_LAG_MAX_S = 5.0   # a plan older than this at its first use is not stretched further
+KEEP_LOG_DAYS = 60     # the dated shadow/ and camera/ logs are for looking back a few weeks, not forever
+
+
+def prune_logs(folder: Path, now: float | None = None) -> int:
+  """Delete the dated shadow and camera logs older than KEEP_LOG_DAYS (nothing pruned them: 2026-11-17 review)."""
+  now = time.time() if now is None else now
+  gone = 0
+  for name in ('shadow', 'camera'):
+    for path in (folder / name).glob('*.jsonl'):
+      try:
+        day = time.mktime(time.strptime(path.stem, '%Y-%m-%d'))
+        if now - day > KEEP_LOG_DAYS * 86400:
+          path.unlink()
+          gone += 1
+      except (ValueError, OSError):
+        continue
+  return gone
 
 
 class MapLookup:
@@ -315,6 +337,7 @@ def main() -> None:
     while True:
       time.sleep(3600)
   folder = root / 'curve_map'
+  prune_logs(folder)
   memory = CurveMemory.load(folder / 'curves.json')
   shadow = Shadow(memory)
   lookup = MapLookup()
@@ -344,7 +367,9 @@ def main() -> None:
         last_lookup, moved = t, 0.0
         cs = sm['carState']
         prefer = 'right' if cs.rightBlinker and not cs.leftBlinker else 'left' if cs.leftBlinker and not cs.rightBlinker else None
-        lookup.request(t, float(gps.latitude), float(gps.longitude), float(gps.bearingDeg), v, prefer)
+        # stamped with the fix's own time, so everything measured "since the plan's start" includes the fix's age
+        t_fix = min(t, sm.logMonoTime['gpsLocationExternal'] / 1e9)
+        lookup.request(t_fix, float(gps.latitude), float(gps.longitude), float(gps.bearingDeg), v, prefer)
       found = lookup.latest()
       model = sm['modelV2'] if sm.seen['modelV2'] else None
       cam = camera.camera_curvature(model) if model is not None else None
@@ -358,7 +383,8 @@ def main() -> None:
       if found is not None:
         if found[4] is not None:
           shadow.plan(found[0], found[1], found[2], found[4], found[3], found[5])
-          map_straight, map_traveled = found[6].get('straight'), 0.0
+          # the car has driven on since the fix the answer was made for
+          map_straight, map_traveled = found[6].get('straight'), v * min(max(t - found[0], 0.0), PLAN_LAG_MAX_S)
         cs = sm['carState']
         blinker = 'right' if cs.rightBlinker and not cs.leftBlinker else 'left' if cs.leftBlinker and not cs.rightBlinker else None
         check = cameras.check(found[0], found[1], found[2], found[3], blinker, found[6], cam,

@@ -211,6 +211,17 @@ class PassTracker:
                      following, float(lat[apex]), pass_profile(curve, approach_speed))
 
 
+def keep_corrupt(path: Path) -> None:
+  """Move an unreadable learned file aside as <name>.corrupt (one copy) and say so in the log."""
+  try:
+    if path.is_file() and path.stat().st_size > 0:
+      os.replace(path, path.with_name(path.name + '.corrupt'))
+      from openpilot.common.swaglog import cloudlog
+      cloudlog.warning(f'{path.name} could not be read; kept as {path.name}.corrupt and starting fresh')
+  except OSError:
+    pass
+
+
 @dataclass
 class CurveRecord:
   latitude: float
@@ -380,6 +391,10 @@ class CurveMemory:
         memory.comfort = result.curve
       memory.records = records
       memory.capability = SteeringCapability.load(doc.get('steering'))
+    except FileNotFoundError:
+      pass
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-      pass  # a missing or corrupt file starts fresh; it is never partially trusted
+      # a corrupt file starts fresh (it is never partially trusted), but not silently: what was there is kept beside
+      # it, since the next save would overwrite weeks of learned curves
+      keep_corrupt(path)
     return memory

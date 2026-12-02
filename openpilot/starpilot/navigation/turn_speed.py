@@ -173,18 +173,23 @@ class TurnSpeeds:
         speeds.table = {k: [round(v * MPH, 3), 1] for k, v in SEED_MPH.items()}
         speeds.migrated = True
       return speeds
+    except FileNotFoundError:
+      return cls()
     except (OSError, ValueError, TypeError, AttributeError, IndexError):
+      from openpilot.starpilot.curve_speed.curve_memory import keep_corrupt
+      keep_corrupt(path)   # not silently: the unreadable table is kept beside it before a fresh one is saved
       return cls()
 
-  def save(self, path: Path) -> None:
+  def save(self, path: Path, background: bool = False) -> None:
+    """background: from plannerd's loop, where the write (synced, so a power cut leaves the old table or the new one)
+    must not make the planner wait: the text is made here and written by starpilot/background_io."""
+    text = json.dumps({'version': TABLE_VERSION, 'speeds': self.table, 'curvatures': self.curvatures}, indent=1)
+    from openpilot.starpilot.background_io import save_later, write_synced
+    if background:
+      save_later(path, text)
+      return
     try:
-      path.parent.mkdir(parents=True, exist_ok=True)
-      tmp = path.with_suffix('.tmp')
-      with open(tmp, 'w') as f:   # synced before the rename: a power cut must leave the old table or the new one
-        f.write(json.dumps({'version': TABLE_VERSION, 'speeds': self.table, 'curvatures': self.curvatures}, indent=1))
-        f.flush()
-        os.fsync(f.fileno())
-      tmp.replace(path)
+      write_synced(path, text)
     except OSError:
       pass
 
@@ -326,7 +331,7 @@ class TurnSpeedHost:
           self.path.with_suffix('.v1.json').write_text(self.path.read_text())   # what was learned before, kept
         except OSError:
           pass
-        self.speeds.save(self.path)
+        self.speeds.save(self.path)   # once ever, at the table's version change: written at once, beside its copy
       self.learner = TurnLearner(self.speeds)
       from openpilot.starpilot.diagnostics.features import ChangeLog
       self.log = ChangeLog('turn_speed', min_gap_s=1.0)
@@ -360,7 +365,7 @@ class TurnSpeedHost:
       learned = self.learner.observe(now, side, float(cs.vEgo), float(cs.yawRate), long_active, bool(cs.gasPressed),
                                      bool(cs.brakePressed), status.get('angle_deg') if status else None)
       if learned is not None:
-        self.speeds.save(self.path)
+        self.speeds.save(self.path, background=True)
       if self._turn_over(now, side, status, float(cs.vEgo), float(cs.yawRate)):
         status = None
       cap, v_turn = ceiling(status, self.speeds)
