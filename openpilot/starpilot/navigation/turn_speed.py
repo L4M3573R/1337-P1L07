@@ -20,6 +20,7 @@ acceleration v^2 * curvature reaches the comma's measured steering limit with it
 from __future__ import annotations
 
 import json
+import os
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -179,7 +180,10 @@ class TurnSpeeds:
     try:
       path.parent.mkdir(parents=True, exist_ok=True)
       tmp = path.with_suffix('.tmp')
-      tmp.write_text(json.dumps({'version': TABLE_VERSION, 'speeds': self.table, 'curvatures': self.curvatures}, indent=1))
+      with open(tmp, 'w') as f:   # synced before the rename: a power cut must leave the old table or the new one
+        f.write(json.dumps({'version': TABLE_VERSION, 'speeds': self.table, 'curvatures': self.curvatures}, indent=1))
+        f.flush()
+        os.fsync(f.fileno())
       tmp.replace(path)
     except OSError:
       pass

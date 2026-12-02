@@ -359,6 +359,8 @@ class CurveMemory:
     try:
       with os.fdopen(fd, 'w') as f:
         json.dump(doc, f, separators=(',', ':'))
+        f.flush()
+        os.fsync(f.fileno())   # a power cut must leave the old memory or the new one, never an empty file
       os.replace(tmp, self.path)
       self.dirty = False
     finally:

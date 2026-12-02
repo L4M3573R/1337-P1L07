@@ -18,6 +18,7 @@ experiment_learn turns the tagged stretches into the winners file read here (loa
 from __future__ import annotations
 
 import json
+import os
 import math
 import random
 from dataclasses import dataclass, field
@@ -312,7 +313,10 @@ def save_vetoes(path: Path, vetoes: dict[str, int]) -> None:
   try:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps({'version': 1, 'epoch': VETO_EPOCH, 'vetoes': vetoes}, indent=1))
+    with open(tmp, 'w') as f:   # synced before the rename: a power cut must not leave an empty veto file
+      f.write(json.dumps({'version': 1, 'epoch': VETO_EPOCH, 'vetoes': vetoes}, indent=1))
+      f.flush()
+      os.fsync(f.fileno())
     tmp.replace(path)
   except OSError:
     pass

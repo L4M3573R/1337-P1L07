@@ -64,6 +64,26 @@ def test_tunnel_restarts_when_the_network_changes(tmp_path, monkeypatch):
   assert not any(p.name.startswith('.frpc-') for p in tmp_path.iterdir())  # config files cleaned up
 
 
+def test_a_tunnel_that_keeps_dying_is_not_started_every_second(tmp_path, monkeypatch):
+  log = tmp_path / 'starts.log'
+  binary = tmp_path / 'frpc'
+  binary.write_text(f'#!/bin/sh\necho start >> {log}\nexit 1\n')   # no internet: the login fails and frpc exits
+  binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+  monkeypatch.setenv('STARPILOT_FRPC_BIN', str(binary))
+  stop = threading.Event()
+  worker = threading.Thread(target=remote_service.supervise_tunnel,
+                            args=(stop, FakePairing(tmp_path)), kwargs={'route': lambda: None}, daemon=True)
+  worker.start()
+  try:
+    assert wait_for(lambda: starts(log) >= 1)
+    time.sleep(7.0)
+    assert 2 <= starts(log) <= 4     # 1 s, 2 s, 4 s apart; it was one start a second (8 here)
+  finally:
+    stop.set()
+    worker.join(timeout=10)
+  assert not worker.is_alive()
+
+
 def test_network_route_needs_no_traffic():
   value = remote_service.network_route()
   assert value is None or value.count('.') == 3

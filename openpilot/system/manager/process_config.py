@@ -239,17 +239,19 @@ procs = [
   PythonProcess("maneuversd", "openpilot.tools.longitudinal_maneuvers.maneuversd", long_maneuver),
   PythonProcess("lateral_maneuversd", "openpilot.tools.lateral_maneuvers.lateral_maneuversd", lat_maneuver),
   PythonProcess("radard", "openpilot.selfdrive.controls.radard", only_onroad),
+  # The fork's own daemons restart after a crash (restart_on_exit: 1 s, then doubling to 30 s between tries). Until
+  # 2026-12-02 one that died stayed dead for the rest of the drive, and being ancillary nobody was told.
   # Observe-only energy ledger; ancillary, so it never blocks engagement.
-  PythonProcess("efficiencyd", "openpilot.starpilot.efficiency.efficiencyd", only_onroad),
+  PythonProcess("efficiencyd", "openpilot.starpilot.efficiency.efficiencyd", only_onroad, restart_on_exit=True),
   # Opt-in BlueDriver OBD logger (fuel flow, hybrid battery); observe only, ancillary like efficiencyd.
-  PythonProcess("bluedriverd", "openpilot.starpilot.obd.bluedriverd", bluedriver_logging, enabled=COMMA_HARDWARE),
-  PythonProcess("edgemapd", "openpilot.starpilot.edgemap.edgemapd", only_onroad),
-  PythonProcess("curvemapd", "openpilot.starpilot.curve_speed.curvemapd", only_onroad),
-  PythonProcess("sideroadd", "openpilot.starpilot.navigation.sideroadd", only_onroad),
+  PythonProcess("bluedriverd", "openpilot.starpilot.obd.bluedriverd", bluedriver_logging, enabled=COMMA_HARDWARE, restart_on_exit=True),
+  PythonProcess("edgemapd", "openpilot.starpilot.edgemap.edgemapd", only_onroad, restart_on_exit=True),
+  PythonProcess("curvemapd", "openpilot.starpilot.curve_speed.curvemapd", only_onroad, restart_on_exit=True),
+  PythonProcess("sideroadd", "openpilot.starpilot.navigation.sideroadd", only_onroad, restart_on_exit=True),
   # Stop-line finder, shadow only: runs the PC-trained model if one is deployed, logs where it and chestnut would stop.
-  PythonProcess("stop_lined", "openpilot.starpilot.stop_line.stop_lined", only_onroad, enabled=not PC),
+  PythonProcess("stop_lined", "openpilot.starpilot.stop_line.stop_lined", only_onroad, enabled=not PC, restart_on_exit=True),
   # 1337 trace: decision-log events, lag/disengage CPU snapshots and a per-minute load line in one daily file.
-  PythonProcess("traced", "openpilot.starpilot.diagnostics.traced", only_onroad),
+  PythonProcess("traced", "openpilot.starpilot.diagnostics.traced", only_onroad, restart_on_exit=True),
   PythonProcess("hardwared", "openpilot.system.hardware.hardwared", always_run),
   PythonProcess("modem", "openpilot.common.hardware.comma.modem", always_run, enabled=COMMA_HARDWARE),
   PythonProcess("usage_stats", "openpilot.starpilot.analytics.runtime", always_run, enabled=COMMA_HARDWARE),

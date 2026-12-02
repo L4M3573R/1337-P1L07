@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import subprocess
 import sys
 import time
@@ -58,6 +59,28 @@ from openpilot.starpilot.drive_state.owner import DriveStateOwner
 from openpilot.starpilot.storage import starpilot_storage_root
 args = json.loads(os.environ['COMMA_UPDATE'])
 p = Params()
+if args.get('release'):
+  # an install that did not start: give back the Offroad this script forced (the comma is as it was found)
+  o = DriveStateOwner(p, starpilot_storage_root() / 'drive-state')
+  s = o.snapshot()
+  o.request('auto', expected_revision=s.revision, authorized=lambda: True, override_allowed=lambda: True)
+  print(json.dumps({'released': True}))
+  sys.exit(0)
+if args['force_offroad']:
+  # the PC checked Park seconds ago (and may have copied a file since): look again here, right before forcing
+  import time
+  from openpilot.cereal import messaging as m
+  sm = m.SubMaster(['carState', 'selfdriveState', 'deviceState'])
+  t = time.time()
+  while time.time() - t < 2: sm.update(100)
+  cs = sm['carState']
+  if sm.seen['carState']:
+    ok = str(cs.gearShifter) == 'park' and abs(cs.vEgo) < 0.1 and not sm['selfdriveState'].enabled
+  else:
+    ok = not sm['deviceState'].started   # onroad without the car's data: not known to be parked
+  if not ok:
+    print(json.dumps({'refused': 'the car is not in Park, stopped and disengaged'}))
+    sys.exit(0)
 if args['branch']:
   p.put('UpdaterTargetBranch', args['branch'], block=True)
 target = p.get('UpdaterTargetBranch')
@@ -93,7 +116,7 @@ def say(msg: str) -> None:
 
 
 def remote(host: str, code: str, env: dict | None = None, timeout: float = 60) -> dict:
-  prefix = f"export COMMA_UPDATE='{json.dumps(env)}'; " if env is not None else ''   # export: REMOTE_PY starts with cd
+  prefix = f'export COMMA_UPDATE={shlex.quote(json.dumps(env))}; ' if env is not None else ''   # export: REMOTE_PY starts with cd
   r = subprocess.run(SSH + [f'comma@{host}', prefix + REMOTE_PY], input=code, capture_output=True, text=True, timeout=timeout)
   lines = [l for l in r.stdout.splitlines() if l.startswith('{')]
   if r.returncode != 0 or not lines:
@@ -102,7 +125,10 @@ def remote(host: str, code: str, env: dict | None = None, timeout: float = 60) -
 
 
 def reachable(host: str) -> bool:
-  return subprocess.run(SSH + [f'comma@{host}', 'true'], capture_output=True, timeout=12).returncode == 0
+  try:
+    return subprocess.run(SSH + [f'comma@{host}', 'true'], capture_output=True, timeout=12).returncode == 0
+  except subprocess.TimeoutExpired:   # an address that accepts the connection and then stalls: try the next one
+    return False
 
 
 def find_host() -> str:
@@ -161,9 +187,12 @@ def main() -> int:
   if a.status:
     return 0
 
-  parked = not st['car_seen'] or (st['gear'] == 'park' and abs(st['speed']) < 0.1 and not st['engaged'])
+  # parked: the car's data says Park, stopped, disengaged; or the comma is offroad (car off). Onroad without the car's
+  # data (just started, or card died) is NOT known to be parked: until 2026-12-02 it passed, and Offroad was forced.
+  parked = (st['gear'] == 'park' and abs(st['speed']) < 0.1 and not st['engaged']) if st['car_seen'] else not st['onroad']
   if not parked:
-    say('refusing: put the car in Park (stopped, disengaged) or turn it off first')
+    say('refusing: put the car in Park (stopped, disengaged) or turn it off first'
+        + ('' if st['car_seen'] else ' (the comma is onroad but has no data from the car yet)'))
     return 2
   push_stop_line()
   target = a.branch or st['target']
@@ -173,11 +202,34 @@ def main() -> int:
     return 2
   if tip == st['commit']:
     say(f'already on the tip of {target} ({tip[:8]}); nothing to install')
-    return 0 if st['aol_link'] or not st['car_seen'] else 1
+    if a.branch and a.branch != st['target']:
+      prep = remote(host, PREPARE, {'branch': a.branch, 'force_offroad': False})
+      say(f"target branch set to {prep['target']} (it was {st['target']})")
+    if not st['car_seen']:
+      say('AOL NOT CHECKED: the comma does not see the car; run --status with the car on')
+      return 3
+    return 0 if st['aol_link'] else 1
 
-  prep = remote(host, PREPARE, {'branch': a.branch, 'force_offroad': not st['offroad_param']})
-  say(f"target branch {prep['target']}; {'forced Offroad' if not st['offroad_param'] else 'already offroad'}")
-  req = remote(host, REQUEST, {'target': prep['target']})
+  forced = not st['offroad_param']
+  prep = remote(host, PREPARE, {'branch': a.branch, 'force_offroad': forced})
+  if prep.get('refused'):
+    say(f"refusing: {prep['refused']} (checked on the comma)")
+    return 2
+  say(f"target branch {prep['target']}; {'forced Offroad' if forced else 'already offroad'}")
+
+  def give_back() -> None:
+    if forced:
+      try:
+        remote(host, PREPARE, {'branch': None, 'force_offroad': False, 'release': True})
+        say('the forced Offroad is released (drive state back to Auto)')
+      except (RuntimeError, subprocess.TimeoutExpired) as e:
+        say(f'could not release the forced Offroad: {e}; a reboot of the comma resets it')
+  try:
+    req = remote(host, REQUEST, {'target': prep['target']})
+  except (RuntimeError, subprocess.TimeoutExpired) as e:
+    say(f'the updater did not take the request: {e}')
+    give_back()
+    return 1
   say(f"fast update requested from the updater (pid {req['pid']}): {req['from_commit'][:8]} -> {tip[:8]}")
 
   start, last_state, rebooting = time.monotonic(), None, False
@@ -216,6 +268,8 @@ def main() -> int:
       say(f"comma came back on {now['commit'][:8]}, not {tip[:8]}: the install did not take")
       return 1
   say('timed out waiting for the install')
+  if not rebooting:
+    give_back()   # it never went down: nothing was installed, do not leave the comma held offroad
   return 1
 
 
