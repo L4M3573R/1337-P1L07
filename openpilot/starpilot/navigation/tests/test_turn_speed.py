@@ -138,6 +138,8 @@ def test_host_saves_what_it_learns(tmp_path):
     clock.t = 100.0 + i * 0.05
     turning = 1.5 <= i * 0.05 < 4.5
     host.sample(sm(v=7 * MPH, long_active=False, yaw=rate if turning else 0.0))
+  from openpilot.starpilot.background_io import SAVER
+  assert SAVER.flush()   # a learned turn is written off plannerd's loop (2026-12-02): wait for it before reading
   saved = json.loads((tmp_path / 'turn_speed.json').read_text())['speeds']
   assert saved['right|unknown'][0] == pytest.approx(7 * MPH, abs=0.05)
 
