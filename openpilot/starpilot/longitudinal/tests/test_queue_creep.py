@@ -191,19 +191,39 @@ def test_a_speed_reading_a_hair_under_zero_is_standing_still_not_moving():
   assert creep.reason == 'moving' and creep.rest_m is None
 
 
-def test_a_lead_that_eases_off_hesitates_and_drives_away_does_not_start_a_roll_up():
-  # bookmarks 2026-12-02 17:14:53 and 17:20:06: the lead crept a meter and a half, paused about a second and left.
-  # With a 0.5 s wait we rolled after it and stopped again while it drove off; the driver pressed the gas.
+def recorded(name):
+  rows = json.loads((RECORDED.parent / name).read_text())
   def lead(t):
-    if t < 2.0:
-      return GAP + 0.2, 0.0, 0.0                      # standing
-    if t < 5.0:
-      return GAP + 0.2 + 0.5 * (t - 2.0), 0.5, 0.0    # eases forward at 1 mph: 1.5 m
-    if t < 6.0:
-      return GAP + 1.7, 0.1, 0.0                      # hesitates for a second
-    return GAP + 1.7 + 2.0 * (t - 6.0), 2.0 + (t - 6.0), 0.0   # and goes
-  trace, creep = simulate(lead, 12)
-  assert max(v for _, _, v, *_ in trace) == 0.0       # we never moved: that is the departure, not a queue moving up
-  # the same lead standing in its new place for good is followed
-  trace, creep = simulate(lambda t: lead(t) if t < 6.0 else (GAP + 1.7, 0.0, 0.0), 15)
-  assert trace[-1][4] > 1.0 and next(t for t, _, v, *_ in trace if v > 0.05) >= 6.4
+    row = rows[min(int(t / STEP), len(rows) - 1)]
+    return row[1], row[2], row[3]
+  return lead, rows[-1][0]
+
+
+def test_the_two_bookmarked_creeping_leads_are_followed_a_few_meters():
+  # 2026-12-02 17:14:53 and 17:20:06 (drive 0000010d seg 18 and 23): the car ahead eased forward for seconds without
+  # standing again; we sat still both times until the driver pressed the gas ("didn't move forward", "didn't pull up")
+  from openpilot.starpilot.longitudinal.queue_creep import FOLLOW_HEADWAY_S, FOLLOW_MAX_M
+  for name in ('queue_creep_0000010d_18.json', 'queue_creep_0000010d_23.json'):
+    lead, seconds = recorded(name)
+    trace, creep = simulate(lead, seconds)
+    moved = trace[-1][4]
+    assert 2.5 <= moved <= FOLLOW_MAX_M + 0.3, (name, moved)                       # we go with it, and only so far
+    assert max(v for _, _, v, *_ in trace) <= MAX_SPEED_MPS + 1e-6
+    assert min(gap for _, gap, *_ in trace) >= GAP - 0.2, name                     # never nearer than the standing gap
+
+
+def test_a_creeping_lead_is_followed_with_room_and_not_past_the_limit():
+  from openpilot.starpilot.longitudinal.queue_creep import FOLLOW_MAX_M
+  # it creeps at 2 mph for 20 s (18 m) and never stands: we go 5 m with it and wait there
+  trace, creep = simulate(lambda t: (GAP + 0.9 * max(t - 2.0, 0.0), 0.9 if t >= 2.0 else 0.0), 22)
+  assert FOLLOW_MAX_M - 0.5 <= trace[-1][4] <= FOLLOW_MAX_M + 0.3 and trace[-1][2] == 0.0
+  assert min(gap for _, gap, v, *_ in trace if v > 0.05) >= GAP + 0.5               # while rolling: further back than behind a standing car
+  # once it stands again in the new place, the rest of the way is rolled up as before
+  trace, creep = simulate(lambda t: (GAP + min(0.9 * max(t - 2.0, 0.0), 9.0), 0.9 if 2.0 <= t < 12.0 else 0.0), 40)
+  assert GAP - 0.2 <= trace[-1][1] <= GAP + DONE_OVER_M + 0.05 and trace[-1][4] > 8.5
+
+
+def test_a_lead_that_drives_off_is_not_followed():
+  # from the line on green (or through a red light): faster than a creep within two seconds
+  trace, creep = simulate(lambda t: (GAP + 0.75 * max(t - 2.0, 0.0) ** 2, 1.5 * max(t - 2.0, 0.0)), 12)
+  assert trace[-1][4] < 2.0 and trace[-1][2] == 0.0      # at most the first meter or two of its creep, then we hold

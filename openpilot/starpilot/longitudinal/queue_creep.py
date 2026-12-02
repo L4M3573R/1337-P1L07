@@ -6,9 +6,10 @@ driver: "people move forward and we don't, leaving massive gaps". Bookmarked 202
 seg 7): stopped 8.6 m behind the lead, the lead moved up 9.8 m at up to 3.4 m/s and stopped, we sat 18.4 m back.
 
 While a stop is held and a radar car that the camera agrees on is ahead, this lets the car roll up to the standing
-gap behind the place where that car last STOOD. A lead that is moving does not pull us along: only its next resting
-place does. So from behind a car waiting at the line we do not move while it leaves (that is the departure
-release's decision, conditional_mode/stop_release.py), and we never pass the lead or release the light.
+gap behind the place where that car last STOOD, and to go with it for a few meters while it creeps forward slowly
+(FOLLOW_MAX_M at up to FOLLOW_MAX_LEAD_MPS, see below). A lead that drives off does not pull us along: from behind
+a car waiting at the line we do not follow it away (that is the departure release's decision,
+conditional_mode/stop_release.py), and we never pass the lead or release the light.
 
 Limits: a lead that comes to rest more than HOP_MAX_M past its last resting place is not followed for the rest of
 this stop (from a standing start that far usually means into the intersection); stop signs and manual Force Stops
@@ -33,10 +34,17 @@ STANDING_NOISE_MPS = 0.2   # a speed reading this far under zero is the car stan
 GAIN = 0.4                 # target speed per meter still to go
 ACCEL_MAX = 0.5
 DECEL_MAX = -1.0
-DWELL_NS = 1_500_000_000   # the lead must have stood in its new place this long before we move. It was 0.5 s:
-                           # a car that eases off the line, hesitates for a moment and then drives away looked
-                           # like a queue moving up, so we rolled a meter after it and stopped again while it left
-                           # (bookmarks 2026-12-02 17:14:53 and 17:20:06; the driver had to press the gas)
+DWELL_NS = 500_000_000     # the opening must last this long before we move
+# Following a lead that creeps forward without standing again (2026-12-02). Bookmarked 17:14:53 and 17:20:06: the car
+# ahead eased forward for five seconds or more, never quite standing, and we sat where we were until the driver
+# pressed the gas ("didn't move forward", "again didn't pull up"). A lead moving no faster than FOLLOW_MAX_LEAD_MPS is
+# the queue creeping, and we go with it at the standing gap plus FOLLOW_HEADWAY_S of its speed. But only FOLLOW_MAX_M
+# from where we stood when it last stood: if it is the first car at a red light and rolls on over the line, that
+# leaves us short of the line (we stood a standing gap plus its own length behind the line), and we wait there.
+# A lead that pulls away faster than that is driving off: following it is the departure release's decision.
+FOLLOW_MAX_LEAD_MPS = 3.0  # 6.7 mph
+FOLLOW_HEADWAY_S = 1.0
+FOLLOW_MAX_M = 5.0
 MAX_GAP_NS = 150_000_000   # samples further apart than this start over
 
 
@@ -66,6 +74,7 @@ class QueueCreep:
     self.active = False
     self.since_ns = self.last_ns = 0
     self.rest_m = None         # meters from us to where the lead last stood
+    self.advanced_m = 0.0      # how far we have rolled since it last stood
     self.refused = False       # the lead jumped too far: not followed until this stop ends
     self.reason = 'idle'
 
@@ -73,7 +82,7 @@ class QueueCreep:
     self.active = False
     self.since_ns = 0
     if forget:
-      self.rest_m, self.refused = None, False
+      self.rest_m, self.refused, self.advanced_m = None, False, 0.0
     self.reason = reason
     return None
 
@@ -101,24 +110,27 @@ class QueueCreep:
     if f.lead_mps < -REST_MPS:
       return self._stop('lead backing up')
     if self.rest_m is not None:
-      self.rest_m -= max(f.v_ego, 0.0) * dt_ns * 1e-9          # we moved toward it
-    if abs(f.lead_mps) < REST_MPS:                   # the lead stands: this is where it rests now
+      step = max(f.v_ego, 0.0) * dt_ns * 1e-9
+      self.rest_m -= step          # we moved toward it
+      self.advanced_m += step
+    resting = abs(f.lead_mps) < REST_MPS
+    if resting:                                      # the lead stands: this is where it rests now
       if f.lead_m > MAX_LEAD_M or (self.rest_m is not None and f.lead_m - self.rest_m > HOP_MAX_M):
         self.refused = True
       elif not self.refused:
-        self.rest_m = f.lead_m
+        self.rest_m, self.advanced_m = f.lead_m, 0.0
     if self.refused:
       return self._stop('lead moved too far to follow')
     if self.rest_m is None:
       return self._stop('lead has not stood yet')
-    over = min(self.rest_m, f.lead_m) - f.stand_gap_m
+    over = min(self.rest_m, f.lead_m) - f.stand_gap_m          # up to where it last stood
+    if not resting and f.lead_mps <= FOLLOW_MAX_LEAD_MPS and f.lead_m <= MAX_LEAD_M:
+      # it creeps on: go with it, a little further back than behind a standing car, and only so far
+      room = f.lead_m - f.stand_gap_m - FOLLOW_HEADWAY_S * f.lead_mps
+      over = max(over, min(room, FOLLOW_MAX_M - self.advanced_m))
     if not self.active:
       if not f.standstill or over < START_OVER_M:
         return self._stop('at the standing gap' if f.standstill else 'moving')
-      if abs(f.lead_mps) >= REST_MPS:
-        self.since_ns = 0          # it is moving again: wait for it to stand before counting
-        self.reason = 'lead still moving'
-        return None
       if self.since_ns == 0:
         self.since_ns = f.now_ns
       if f.now_ns - self.since_ns < DWELL_NS:
@@ -127,7 +139,7 @@ class QueueCreep:
       self.active = True
     if over <= DONE_OVER_M:
       return self._stop('arrived')
-    self.reason = 'rolling up'
+    self.reason = 'rolling up' if resting else 'following the creeping lead'
     target = min(MAX_SPEED_MPS, GAIN * over)
     return max(DECEL_MAX, min(ACCEL_MAX, target - f.v_ego))
 
