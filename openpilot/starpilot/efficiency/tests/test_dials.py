@@ -782,3 +782,20 @@ def test_the_judge_starts_a_new_season_at_the_first_steps_and_keeps_the_old_one(
   assert doc['dials']['hold|all']['step'] == {'d': 1.0, 'k': 0.25}             # it carried the warm 0.25 and 0.05 before
   assert doc['dials']['_seasons']['warm']['hold|all']['step'] == {'d': 0.25, 'k': 0.05}
   assert dl.load_state(tmp_path / 'experiments.json')['hold|all'].step == {'d': 1.0, 'k': 0.25}   # what the experimenter drives
+
+
+def test_a_car_ahead_pulling_away_at_about_the_limit_does_not_switch_the_float_on_and_off():
+  # Bookmarked 2026-12-02 17:37:51 at 69 mph ("it keeps gassing and stopping"): the lead pulled away at 1.4 to 1.9 m/s
+  # with the gap 0.2 to 0.5 s over the settled one; the hold came back every time it dropped under 1.5 m/s and the
+  # car went 0.5 m/s2, nothing, 0.5 m/s2 once a second
+  exp = _floating(g=0.5)
+  caps = []
+  for i in range(120):   # 6 s of the lead pulling away at 1.3 to 1.7 m/s, the gap opening slowly from 2.0 s
+    plan = exp.sample(_follow(5.05 + i * 0.05, lead_v=31.3 + 0.4 * (i // 10 % 2), gap_s=2.0 + 0.002 * i, a=0.3))
+    caps.append(plan.accel_max)
+  first_free = caps.index(None)
+  assert first_free <= 12                       # the first time it pulls away faster than the limit
+  assert set(caps[first_free:]) == {None}       # and from there it closes up in one go
+  # once the gap is closed again the float is back for the next opening
+  plan = exp.sample(_follow(11.1, gap_s=1.85))
+  assert plan.accel_max == 0.0 and not exp.gap_closing

@@ -721,7 +721,12 @@ class DialExperimenter(Experimenter):
       self.gap_closing = True
     elif over <= FOLLOW_FLOAT_CLOSED_S:
       self.gap_closing = False
-    if self.gap_closing or f.v_ego < FOLLOW_FLOAT_MIN_MPS or f.lead_v - f.v_ego > FOLLOW_FLOAT_LEAVING_MPS:
+    if f.lead_v - f.v_ego > FOLLOW_FLOAT_LEAVING_MPS:
+      # The car ahead is pulling away: close up, and keep closing until the gap is back. Until 2026-12-02 this was
+      # asked anew every frame: a lead pulling away at about the limit switched the hold on and off each second, and
+      # the car went gas, nothing, gas (bookmarked 17:37:51 at 69 mph: "it keeps gassing and stopping").
+      self.gap_closing = True
+    if self.gap_closing or f.v_ego < FOLLOW_FLOAT_MIN_MPS:
       return None
     if over > self.gap_over:
       self.spent_s += over - self.gap_over   # a gap one second longer is one second later, once
