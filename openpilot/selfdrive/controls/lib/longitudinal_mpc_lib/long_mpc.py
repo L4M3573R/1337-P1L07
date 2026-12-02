@@ -11,7 +11,7 @@ from openpilot.starpilot.longitudinal.lead_takeoff_preferences import MAX_ACCEL 
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
 # WARNING: imports outside of constants will not trigger a rebuild
-from openpilot.starpilot.longitudinal.standing_gap import obstacle_shift
+from openpilot.starpilot.longitudinal.standing_gap import near_scale, obstacle_shift
 from openpilot.selfdrive.modeld.constants import index_function, ModelConstants
 from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU, RADAR_TO_CAMERA
 
@@ -595,10 +595,12 @@ class LongitudinalMpc:
 
     if type(closer_stopped_gap_m) in (int, float) and math.isfinite(closer_stopped_gap_m) and 0.0 < closer_stopped_gap_m <= 3.0:
       # 1337 (starpilot/longitudinal/standing_gap.py): stand closer behind a slow or stopped lead. Target only.
+      # ...and less of it the nearer the real car already is for our speed (standing_gap.near_scale)
+      v_now = float(self.x0[1])
       if radarstate.leadOne.present:
-        lead_0_obstacle += obstacle_shift(closer_stopped_gap_m, lead_xv_0[:, 1])
+        lead_0_obstacle += obstacle_shift(closer_stopped_gap_m * near_scale(float(radarstate.leadOne.dRel), v_now, float(radarstate.leadOne.vLead)), lead_xv_0[:, 1])
       if radarstate.leadTwo.present:
-        lead_1_obstacle += obstacle_shift(closer_stopped_gap_m, lead_xv_1[:, 1])
+        lead_1_obstacle += obstacle_shift(closer_stopped_gap_m * near_scale(float(radarstate.leadTwo.dRel), v_now, float(radarstate.leadTwo.vLead)), lead_xv_1[:, 1])
 
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
     self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]

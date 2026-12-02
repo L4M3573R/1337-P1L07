@@ -176,3 +176,16 @@ def test_the_planner_hook_rolls_up_under_a_light_hold_and_an_enhanced_stop_but_n
   del sm['radarState']
   assert apply(creep, sm, None, planner, detector, now_ns=now, stand_gap=GAP, force_stop=force_stop) is False
   assert planner.output_should_stop is True
+
+
+def test_a_speed_reading_a_hair_under_zero_is_standing_still_not_moving():
+  # 2026-12-02 17:03: standing behind a stopped car the speed read -0.0x; that counted as "moving" and forgot where
+  # the lead stood twice a second, so the state flipped for the whole stop and a roll-up could not have started
+  creep = QueueCreep()
+  reasons = []
+  for i in range(40):
+    creep.update(frame(i, v_ego=-0.02 if i % 2 else 0.0, lead_m=2.2, lead_mps=0.0))
+    reasons.append(creep.reason)
+  assert set(reasons[2:]) == {'at the standing gap'} and creep.rest_m == 2.2
+  creep.update(frame(41, v_ego=-0.5, lead_m=2.2, lead_mps=0.0))        # really rolling backwards: that is moving
+  assert creep.reason == 'moving' and creep.rest_m is None

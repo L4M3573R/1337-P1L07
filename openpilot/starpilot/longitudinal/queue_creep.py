@@ -29,6 +29,7 @@ MAX_LATERAL_M = 2.5        # loose sanity bound only, see above
 MIN_PROB = 0.95            # the camera's lead matches this radar track
 MAX_SPEED_MPS = 2.0        # 4.5 mph
 MAX_EGO_MPS = 3.0
+STANDING_NOISE_MPS = 0.2   # a speed reading this far under zero is the car standing still
 GAIN = 0.4                 # target speed per meter still to go
 ACCEL_MAX = 0.5
 DECEL_MAX = -1.0
@@ -87,14 +88,17 @@ class QueueCreep:
       return self._stop('no hold', forget=True)
     if not f.engaged or f.pedal or not f.drive_gear:
       return self._stop('driver or not engaged', forget=True)
-    if not 0.0 <= f.v_ego <= MAX_EGO_MPS:
+    # Standing still the speed reads a hair either side of zero. A reading just under it used to count as "moving"
+    # and forget where the lead stood, twice a second, for as long as the car stood (2026-12-02 17:03, 2.2 m behind
+    # a stopped car: the log flipped between "moving" and "at the standing gap" the whole stop).
+    if not -STANDING_NOISE_MPS <= f.v_ego <= MAX_EGO_MPS:
       return self._stop('moving', forget=True)
     if not (f.lead_present and f.lead_radar and f.lead_prob >= MIN_PROB) or abs(f.lead_lateral_m) > MAX_LATERAL_M:
       return self._stop('no confirmed radar lead', forget=True)
     if f.lead_mps < -REST_MPS:
       return self._stop('lead backing up')
     if self.rest_m is not None:
-      self.rest_m -= f.v_ego * dt_ns * 1e-9          # we moved toward it
+      self.rest_m -= max(f.v_ego, 0.0) * dt_ns * 1e-9          # we moved toward it
     if abs(f.lead_mps) < REST_MPS:                   # the lead stands: this is where it rests now
       if f.lead_m > MAX_LEAD_M or (self.rest_m is not None and f.lead_m - self.rest_m > HOP_MAX_M):
         self.refused = True

@@ -28,6 +28,31 @@ def closer_gap_m(cp) -> float:
   return STOCK_STAND_GAP_M - stand_gap_m(cp)
 
 
+# Not closer than this (2026-12-02). The planner comes to rest at different distances for different stops: about a
+# meter and a half shorter behind a car that brakes to a stop in front of us than behind one already standing, and the
+# closer target moved every one of them by the same 2.5 m. Bookmarked 2026-12-02 17:03:38: the lead braked from 31 mph,
+# we stopped 2.2 m (7 ft) behind it. So the closer target now gives way as the real gap gets small for the speed the
+# car still has: all of it is there while the lead is FLOOR_M + FLOOR_S of travel + FADE_M away or more, none of it
+# once the gap is down to FLOOR_M + FLOOR_S of travel, where the planner brakes for the stock distance again.
+FLOOR_M = 3.2
+FLOOR_S = 0.8
+FADE_M = 2.5
+
+
+OPENING_MPS = 0.3   # the lead is pulling away by this much: the floor is for closing in, not for setting off
+
+
+def near_scale(lead_m: float, v_ego: float, lead_mps: float | None = None) -> float:
+  """How much of the closer target applies with the lead this near at this speed: 1 (all of it) down to 0. A lead
+  that is pulling away gets all of it: holding the target back there would only make the car set off later than
+  stock from the closer place it stands in."""
+  if not np.isfinite(lead_m) or not np.isfinite(v_ego):
+    return 0.0
+  if lead_mps is not None and np.isfinite(lead_mps) and lead_mps - v_ego > OPENING_MPS:
+    return 1.0
+  return float(np.clip((lead_m - (FLOOR_M + FLOOR_S * max(v_ego, 0.0))) / FADE_M, 0.0, 1.0))
+
+
 def obstacle_shift(closer_m: float, lead_speed):
   """Meters to add to a lead's obstacle position, per horizon step."""
   return closer_m * np.clip(1.0 - np.asarray(lead_speed, dtype=float) / TAPER_MPS, 0.0, 1.0)
