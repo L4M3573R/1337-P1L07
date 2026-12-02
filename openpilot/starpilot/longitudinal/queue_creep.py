@@ -33,7 +33,10 @@ STANDING_NOISE_MPS = 0.2   # a speed reading this far under zero is the car stan
 GAIN = 0.4                 # target speed per meter still to go
 ACCEL_MAX = 0.5
 DECEL_MAX = -1.0
-DWELL_NS = 500_000_000     # the opening must last this long before we move
+DWELL_NS = 1_500_000_000   # the lead must have stood in its new place this long before we move. It was 0.5 s:
+                           # a car that eases off the line, hesitates for a moment and then drives away looked
+                           # like a queue moving up, so we rolled a meter after it and stopped again while it left
+                           # (bookmarks 2026-12-02 17:14:53 and 17:20:06; the driver had to press the gas)
 MAX_GAP_NS = 150_000_000   # samples further apart than this start over
 
 
@@ -112,6 +115,10 @@ class QueueCreep:
     if not self.active:
       if not f.standstill or over < START_OVER_M:
         return self._stop('at the standing gap' if f.standstill else 'moving')
+      if abs(f.lead_mps) >= REST_MPS:
+        self.since_ns = 0          # it is moving again: wait for it to stand before counting
+        self.reason = 'lead still moving'
+        return None
       if self.since_ns == 0:
         self.since_ns = f.now_ns
       if f.now_ns - self.since_ns < DWELL_NS:

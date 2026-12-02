@@ -73,7 +73,7 @@ def test_the_bookmarked_stop_we_close_the_first_gap_then_follow_the_lead_to_its_
   assert trace[-1][4] > 14.0                                                             # we moved up 14+ m instead of 0
   assert min(gap for _, gap, *_ in trace) >= GAP - 0.2 and max(v for _, _, v, *_ in trace) <= MAX_SPEED_MPS + 1e-6
   first_move = next(t for t, _, v, *_ in trace if v > 0.05)
-  assert first_move < 1.5                                   # the 8.6 m first gap is closed without waiting for the lead
+  assert first_move < 2.5                                   # the 8.6 m first gap is closed without waiting for the lead (after the 1.5 s the lead must have stood)
   at_seven = next(row for row in trace if row[0] >= 7.0)
   assert at_seven[1] < 15.0                                 # recorded: 18.4 m at the moment the driver took over
 
@@ -137,10 +137,10 @@ def test_the_radar_side_jump_seen_in_the_recording_does_not_stop_a_roll_up():
 
 def test_stale_samples_start_over_and_bad_numbers_are_refused():
   creep = QueueCreep()
-  for i in range(12):
+  for i in range(34):
     creep.update(frame(i, lead_m=GAP + 3.0))
   assert creep.active
-  assert creep.update(frame(40, lead_m=GAP + 3.0)) is None and not creep.active   # a 1.4 s gap in the samples
+  assert creep.update(frame(62, lead_m=GAP + 3.0)) is None and not creep.active   # a 1.4 s gap in the samples
   assert QueueCreep().update(frame(0, lead_m=float('nan'))) is None
 
 
@@ -162,7 +162,7 @@ def test_the_planner_hook_rolls_up_under_a_light_hold_and_an_enhanced_stop_but_n
            (dict(force_reason='manual'), False), (dict(reason='sign'), False), (dict(should_stop=False), False))
   for kw, rolls in cases:
     creep, rolled = QueueCreep(), False
-    for i in range(20):
+    for i in range(40):
       sm, planner, detector, force_stop, now = live(i, lead_m=GAP + 2.5, **kw)
       if apply(creep, sm, None, planner, detector, now_ns=now, stand_gap=GAP, force_stop=force_stop):
         rolled = True
@@ -189,3 +189,21 @@ def test_a_speed_reading_a_hair_under_zero_is_standing_still_not_moving():
   assert set(reasons[2:]) == {'at the standing gap'} and creep.rest_m == 2.2
   creep.update(frame(41, v_ego=-0.5, lead_m=2.2, lead_mps=0.0))        # really rolling backwards: that is moving
   assert creep.reason == 'moving' and creep.rest_m is None
+
+
+def test_a_lead_that_eases_off_hesitates_and_drives_away_does_not_start_a_roll_up():
+  # bookmarks 2026-12-02 17:14:53 and 17:20:06: the lead crept a meter and a half, paused about a second and left.
+  # With a 0.5 s wait we rolled after it and stopped again while it drove off; the driver pressed the gas.
+  def lead(t):
+    if t < 2.0:
+      return GAP + 0.2, 0.0, 0.0                      # standing
+    if t < 5.0:
+      return GAP + 0.2 + 0.5 * (t - 2.0), 0.5, 0.0    # eases forward at 1 mph: 1.5 m
+    if t < 6.0:
+      return GAP + 1.7, 0.1, 0.0                      # hesitates for a second
+    return GAP + 1.7 + 2.0 * (t - 6.0), 2.0 + (t - 6.0), 0.0   # and goes
+  trace, creep = simulate(lead, 12)
+  assert max(v for _, _, v, *_ in trace) == 0.0       # we never moved: that is the departure, not a queue moving up
+  # the same lead standing in its new place for good is followed
+  trace, creep = simulate(lambda t: lead(t) if t < 6.0 else (GAP + 1.7, 0.0, 0.0), 15)
+  assert trace[-1][4] > 1.0 and next(t for t, _, v, *_ in trace if v > 0.05) >= 6.4
