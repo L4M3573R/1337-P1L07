@@ -76,3 +76,13 @@ def test_rolling_stop_is_found_and_its_approach_is_not_a_no_stop_frame():
   assert approach.any() and not np.any(target[approach] == 0)
   # slowing behind a car is not a rolling stop
   assert not find_rolls(t, v, s, np.full(n, 8.0), np.zeros(n, dtype=bool))
+
+
+def test_a_stop_before_a_missing_segment_is_parking_only_in_park():
+  # finding 34 (2026-11-17 review): the puller drops segments where the car stood still, a long red light among them
+  from openpilot.starpilot.stop_line.extract import line_stops_before_a_gap
+  from openpilot.starpilot.stop_line.labels import Stop
+  stops = [Stop(10, True, False, True, False, False), Stop(400, True, False, True, False, True)]
+  assert [s.last for s in line_stops_before_a_gap(stops, in_park_at_end=False, final_piece=False)] == [False, False]   # a red light
+  assert [s.last for s in line_stops_before_a_gap(stops, in_park_at_end=True, final_piece=False)] == [False, True]     # idling in a lot
+  assert [s.last for s in line_stops_before_a_gap(stops, in_park_at_end=False, final_piece=True)] == [False, True]     # the drive's end

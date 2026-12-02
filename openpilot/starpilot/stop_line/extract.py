@@ -13,6 +13,7 @@ table doesn't have yet (old drives arrive piece by piece); otherwise it is skipp
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import subprocess
@@ -29,7 +30,17 @@ from openpilot.starpilot.stop_line.labels import find_rolls, find_stops, label_f
 GAP_S = 1.0
 FIELDS = ('t', 'frame_id', 'seg', 'seg_frame', 'v', 'standstill', 'brake', 'gas', 'long_active', 'lead_d',
           'model_stop', 'model_should_stop', 'big', 'sign', 'lat', 'lon', 'bearing', 'cal_roll', 'cal_pitch', 'cal_yaw',
-          'cal_height')
+          'cal_height', 'park')
+
+
+def line_stops_before_a_gap(stops: list, in_park_at_end: bool, final_piece: bool) -> list:
+  """A stop that runs to the end of its piece is taken for parking (never a label). At the drive's real end, or with
+  the car in Park, it is. But the puller leaves out whole segments in which the car never moved, a long red light
+  among them (2026-11-17 review, finding 34): a stop that runs into such a gap with the car still in gear was a
+  stop at a line, and is kept."""
+  if final_piece or in_park_at_end:
+    return stops
+  return [dataclasses.replace(x, last=False) for x in stops]
 
 
 def list_segments(host: str, src: str) -> dict[str, list[int]]:
@@ -47,7 +58,7 @@ def list_segments(host: str, src: str) -> dict[str, list[int]]:
 def read_segment(path: str, seg: int) -> dict[str, np.ndarray] | None:
   from openpilot.tools.lib.logreader import LogReader
   rows: dict[str, list] = {k: [] for k in FIELDS}
-  car = dict(v=np.nan, standstill=False, brake=False, gas=False)
+  car = dict(v=np.nan, standstill=False, brake=False, gas=False, park=False)
   long_active, lead_d, sign = False, np.nan, False
   gps = (np.nan, np.nan, np.nan)
   cal = (np.nan, np.nan, np.nan, np.nan)  # camera roll, pitch, yaw (rad) and height (m) once calibrated
@@ -56,7 +67,8 @@ def read_segment(path: str, seg: int) -> dict[str, np.ndarray] | None:
     w = m.which()
     if w == 'carState':
       cs = m.carState
-      car = dict(v=cs.vEgo, standstill=cs.standstill, brake=cs.brakePressed, gas=cs.gasPressed)
+      car = dict(v=cs.vEgo, standstill=cs.standstill, brake=cs.brakePressed, gas=cs.gasPressed,
+                 park=str(cs.gearShifter) == 'park')
     elif w == 'carControl':
       long_active = m.carControl.longActive
     elif w == 'radarState':
@@ -136,6 +148,7 @@ def extract_route(route: str, segs: list[int], host: str, src: str, out_dir: Pat
     s = travel(t[sl], v)
     s_all[sl] = s
     stops = find_stops(t[sl], v, s, data['lead_d'][sl], data['brake'][sl], data['model_stop'][sl], data['sign'][sl])
+    stops = line_stops_before_a_gap(stops, bool(data['park'][sl][-1]), hi == t.size)
     rolls = find_rolls(t[sl], v, s, data['lead_d'][sl], data['sign'][sl])
     d, tg, sid = label_frames(t[sl], v, s, stops, rolls)
     for r in rolls:
