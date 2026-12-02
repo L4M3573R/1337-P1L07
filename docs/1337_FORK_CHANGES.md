@@ -118,10 +118,22 @@ Each entry: what it does, where it lives, the commits, and what must survive a m
 - **Parking-lot EPS test switch** (2026-11-16): `hyundai/carcontroller.eps_test_max_angle`: `/data/starpilot/eps_test.json`
   {"max_angle": deg} moves the >90 degree cut-out (stock 85 deg after 89 frames) for that drive. Test only; remove the
   file after the test. The test pattern itself is a script run over SSH with JoystickDebugMode, not in the repo.
-- **Turn yield** (2026-11-16): `starpilot/lateral/turn_yield.py`, `controlsd._turn_yielding`. Below 20 mph with one
-  blinker, while the driver steers toward it, the lateral controller runs inactive (no torque, state reset; latActive
-  stays true) and takes back over 0.3 s after release; logs `turn_yield` changes. The controller had pushed back at full
-  torque in 7 of 37 comma-steered turns; a replay covers 88 % of those samples.
+- **No push-back in turns** (2026-11-17, replaces the turn yield of 11-16, which dropped the comma's torque for the
+  rest of a turn): `starpilot/lateral/turn_yield.py` `no_push_back` / `driver_yield`, `controlsd._turn_no_push_back`,
+  `controlsd._driver_yield`. Below 20 mph with one blinker and the wheel past 20 deg toward it, the comma never
+  pushes the wheel back; when the driver clearly has the wheel it never pushes against them. The comma keeps
+  steering through a nudge. Since 2026-12-02 the controller is told while its torque is held at zero (as for a
+  safety limit), so its integrator does not wind up against the turn; logs `turn_no_push_back` changes.
+
+### Off-car services and the scorecard (2026-12-02)
+- `offcar/nnlc_trainer` (the steering model trainer, version 6) and `offcar/scorecard` run on the Unraid box; their
+  source is here and `offcar/build.sh <service> <tag>` builds them there with this checkout's log schema.
+- The scorecard reads every settled drive once: a review of the drive (alerts, disengagements, stalls, always-on
+  lateral, dead processes) and scores for the systems that only log what they would do (blinker turn timing, map
+  curve speed), each with the bar to clear before switching it on is worth proposing. `scripts/scorecard.py` shows
+  the scores, `--drive last` a drive.
+- The fork's own daemons restart after a crash (`restart_on_exit`); turn speeds, curve memory and vetoes are synced
+  to disk before the rename; the Galaxy tunnel backs off instead of restarting every second without internet.
 
 ### Turns
 - **Blinker turn guidance** (`36a3dc1aa9`, `d2ecbfb5c2`, `42de700f0b`, `4f1ebefe17`): `starpilot/navigation/intent.py`,
