@@ -27,10 +27,17 @@ from pathlib import Path
 MPH = 0.44704
 EXPLOIT = 0.5            # an episode drives the center this often, a probe otherwise
 PULSE_GLIDE_ON_MPH = 0.75   # a Pulse and Glide band under this is off
-DIALS_EPOCH = 1          # dial definitions; a state file of another epoch starts over
+# Dial definitions; a state file of another epoch starts over. 2 (2026-12-01): the steps had been halved by probes
+# that only looked like losses (under 3 % on a few noisy miles, at unmatched speeds) down to effects too small to
+# measure; they start again at the first step and the stored drives are judged again under the new rules.
+DIALS_EPOCH = 2
 # Situations learned once for every speed (experiment.POOLED, 2026-11-25): their older per-band states are dropped, so
 # they start over from normal (the stop dials had also been halved down to untestable steps by false vetoes).
-POOLED = ('accelerate', 'follow', 'hold', 'stop', 'approach')
+POOLED = ('follow', 'hold', 'stop', 'approach')
+# Speeding up is learned apart for an engine that is already running and for electric driving (2026-12-01): the same
+# 600 m burned 2.57 gal/100 mi from an engine start against 1.80 from an electric one, so one pooled setting was
+# judged mostly on which of the two a probe happened to get.
+ACCELERATE_CONTEXTS = ('engine', 'ev')
 
 
 @dataclass(frozen=True)
@@ -58,7 +65,11 @@ DIALS: dict[str, tuple[Dial, ...]] = {
   'launch': (Dial('a', 'take-off strength', 0.5, 1.0, 1.0, 0.15, 0.05, -1),),
   'accelerate': (Dial('a', 'acceleration strength', 0.5, 1.0, 1.0, 0.15, 0.05, -1),
                  Dial('e', 'ease off before the set speed (mph)', 0.0, 6.0, 0.0, 2.0, 0.5, +1, 1)),
-  'follow': (Dial('a', 'speed-up strength behind a car', 0.4, 1.0, 1.0, 0.2, 0.05, -1),),
+  # g (2026-12-01): following is 47 % of the comma's fuel and 44 % of what its braking throws away; the car copies
+  # every speed change of the car ahead. With g the gap may open this far beyond where the planner settles before
+  # the car speeds up after it (braking is never touched). Old variants without it read as g 0.
+  'follow': (Dial('a', 'speed-up strength behind a car', 0.4, 1.0, 1.0, 0.2, 0.05, -1),
+             Dial('g', 'the gap may open this many seconds before closing up (0 = normal)', 0.0, 1.5, 0.0, 0.5, 0.25, +1)),
   'ev': (Dial('a', 'acceleration strength in EV range', 0.25, 1.0, 1.0, 0.25, 0.05, -1),),
   'stop': (Dial('r', 'stopping rate (m/s2; lower starts slowing earlier and gentler)', 0.3, 2.0, 2.0, 0.5, 0.1, -1),),
   'approach': (Dial('h', 'lift off this many seconds before catching a slower car (0 = normal)', 0.0, 20.0, 0.0, 6.0,
@@ -74,6 +85,8 @@ DIALS: dict[str, tuple[Dial, ...]] = {
   'uphill': (Dial('s', 'sag on uphills (mph)', 0.0, 2.0, 0.0, 1.0, 0.25, +1),),
   'downhill': (Dial('c', 'carry over the set speed downhill (mph)', 0.0, 3.0, 0.0, 1.5, 0.25, 0),),
 }
+
+LATER_DIALS = {'follow': ('g',)}   # dials added after variants of the category were already stored
 
 _PART = re.compile(r'([a-z])(-?\d+(?:\.\d+)?)')
 
@@ -95,9 +108,21 @@ def decode(category: str, variant: str) -> dict[str, float] | None:
     return None
   values = {k: float(v) for k, v in parts}
   dials = {d.key: d for d in DIALS[category]}
-  if set(values) != set(dials) or any(not dials[k].low - 1e-9 <= x <= dials[k].high + 1e-9 for k, x in values.items()):
+  if not values or not set(values) <= set(dials) or len(parts) != len(values):
+    return None
+  # a dial added later (LATER_DIALS) is at its start in variants written before it; any other dial must be there
+  if any(d.key not in values and d.key not in LATER_DIALS.get(category, ()) for d in DIALS[category]):
+    return None
+  values = {d.key: values.get(d.key, d.start) for d in DIALS[category]}
+  if any(not dials[k].low - 1e-9 <= x <= dials[k].high + 1e-9 for k, x in values.items()):
     return None
   return values
+
+
+def normalized(category: str, variant: str) -> str:
+  """A dial variant as it is written today (an older one gains the dials added since); anything else unchanged."""
+  values = decode(category, variant)
+  return encode(category, values) if values is not None else variant
 
 
 def is_dial_variant(category: str, variant: str) -> bool:
@@ -149,6 +174,8 @@ def load_state(path: Path | None) -> dict[str, Situation]:
         continue
       if category in POOLED and key != f'{category}|all':
         continue   # a per-band state from before the pooling
+      if category == 'accelerate' and key.split('|', 1)[1] not in ACCELERATE_CONTEXTS:
+        continue
       center = decode(category, encode(category, s.get('center', {})))
       step = s.get('step', {})
       if center is None or not isinstance(step, dict):

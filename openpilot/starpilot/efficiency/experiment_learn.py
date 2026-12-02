@@ -36,10 +36,12 @@ from typing import NamedTuple
 
 import numpy as np
 
-from openpilot.starpilot.efficiency.dials import (DIALS, Situation, blocked_by_veto, decode, encode, is_dial_variant,
-                                                  load_state, new_situation, state_doc, step_back, vetoed_values)
-from openpilot.starpilot.efficiency.experiment import (CATEGORIES, MPH, POOLED, POOLED_CONTEXT, TIME_BUDGET_S_PER_H, VETO_LIMIT,
-                                                       load_vetoes, outside_band)
+from openpilot.starpilot.efficiency.dials import (ACCELERATE_CONTEXTS, DIALS, EXPLOIT, Situation, blocked_by_veto, decode,
+                                                  encode, is_dial_variant, load_state, new_situation, normalized,
+                                                  state_doc, step_back, vetoed_values)
+from openpilot.starpilot.efficiency.experiment import (ACCELERATE_ENGINE, ACCELERATE_EV, CATEGORIES, MPH, POOLED,
+                                                       POOLED_CONTEXT, TIME_BUDGET_S_PER_H, VETO_LIMIT, load_vetoes,
+                                                       outside_band)
 from openpilot.starpilot.efficiency.ledger import BATTERY_KWH, GAL_PER_BATTERY_KWH
 from openpilot.starpilot.efficiency.learner import REGEN_ROUND_TRIP, WHEEL_J_PER_GAL
 
@@ -85,6 +87,20 @@ DIAL_MIN_DRIVES = 4
 DIAL_CONFIDENCE = 0.95
 DIAL_MIN_MILES = 4.0
 DIAL_MIN_EPISODES = 12
+# A probe has lost (and its dial's step may halve) only when it is unlikely to reach MIN_GAIN: fewer than this share
+# of the resamples show it. Until 2026-12-01 "under 3 % so far" counted as lost whatever the scatter, so a probe at
+# +2.9 % on five noisy miles halved the step: hold went 1.0 -> 0.5 mph, the launch 15 % -> 5 %, Pulse and Glide
+# 2 -> 0.5 mph, each to an effect that needs hundreds of miles to see, with 97 % of the time budget unused.
+LOST_BELOW = 0.10
+MAX_JUDGE_ROUNDS = 6      # a move or a halved step is judged on with the driving already stored, not one per drive
+# The test plan (testing_plan): how the on-road testing time is spent.
+PROBE_SHARE_LEADING = 0.7   # a probe is ahead and nearly sure: resolve it
+PROBE_SHARE_SETTLED = 0.2   # every probe lost at the finest step: the learned setting drives, the rest is still checked
+LEADING_CONFIDENCE = 0.8
+PARK_AFTER_H = 30.0         # a probe would need more engaged hours than this for its minimum driving: parked this season
+PARK_MIN_HOURS = 3.0        # nothing is parked before the season has this much comma driving to go by
+SETTLED_WEIGHT = 0.3
+MIN_WEIGHT = 0.02
 # The pitch signal reads nose-up all the time (0.93 deg over the first week: every round trip "climbed"), so a third
 # of the driving counted as uphill and the climb correction took 46 % of the fuel. Its long-run mean is the zero.
 PITCH_ZERO_MIN_MILES = 30.0
@@ -235,6 +251,17 @@ def _stretch_outside_band(category: str, context: str, stretch: dict) -> bool:
   return outside_band(category, context, (v0 + v1) / 2.0)
 
 
+def situation_context(category: str, context: str, first: dict) -> str:
+  """The context a stored run is judged under today: older per-band runs join the pooled situation, and speeding up
+  stored before its engine/electric split goes by what the engine was doing as it began (its first stretch)."""
+  if category in POOLED:
+    return POOLED_CONTEXT
+  if category == 'accelerate' and context not in ACCELERATE_CONTEXTS:
+    share = first.get('engine')
+    return ACCELERATE_EV if isinstance(share, (int, float)) and share < 0.5 else ACCELERATE_ENGINE
+  return context
+
+
 def samples(drives: list[list[dict]], corrections: dict | None = None,
             season: str | None = None) -> dict[tuple[str, str, str], list[Run]]:
   """(category, context, variant) -> runs per stretch (steady) or per episode window (launches): gallons corrected for
@@ -252,8 +279,8 @@ def samples(drives: list[list[dict]], corrections: dict | None = None,
       category, context, variant = tag.split('|')
       if category not in CATEGORIES or (variant not in CATEGORIES[category] and not is_dial_variant(category, variant)):
         continue
-      if category in POOLED:
-        context = POOLED_CONTEXT   # older per-band runs join the pooled situation
+      variant = normalized(category, variant)   # a setting stored before a dial was added is that dial at its start
+      context = situation_context(category, context, s)
       run_season = season_of(s.get('ambient_c'))
       if season is not None and run_season != season:
         continue
@@ -494,8 +521,9 @@ def _short(category: str, rows: list) -> bool:
 
 
 def _pair(category: str, center_rows: list, probe_rows: list, rng: random.Random):
-  """(center gal, center min, probe gal, probe min per 100 mi, confidence the probe uses less) on the roads both drove,
-  or None while either side is short (too little driving, or from fewer than DIAL_MIN_DRIVES drives)."""
+  """(center gal, center min, probe gal, probe min per 100 mi, confidence the probe uses less, confidence it uses
+  MIN_GAIN less) on the roads both drove, or None while either side is short (too little driving, or from fewer than
+  DIAL_MIN_DRIVES drives)."""
   if any(_short(category, rs) for rs in (center_rows, probe_rows)):
     return None
   rows = {'center': center_rows, 'probe': probe_rows}
@@ -508,9 +536,12 @@ def _pair(category: str, center_rows: list, probe_rows: list, rng: random.Random
   if any(_short(category, rs) for rs in (center_rows, probe_rows)):
     return None
   (cg, cm), (pg, pm) = _rates(center_rows, strata), _rates(probe_rows, strata)
-  wins = sum(_rates(_resample_drives(probe_rows, rng), strata)[0] < _rates(_resample_drives(center_rows, rng), strata)[0]
-             for _ in range(RESAMPLES))
-  return cg, cm, pg, pm, wins / RESAMPLES
+  wins = gains = 0
+  for _ in range(RESAMPLES):
+    probe, center = _rates(_resample_drives(probe_rows, rng), strata)[0], _rates(_resample_drives(center_rows, rng), strata)[0]
+    wins += probe < center
+    gains += probe <= center * (1.0 - MIN_GAIN)
+  return cg, cm, pg, pm, wins / RESAMPLES, gains / RESAMPLES
 
 
 def judge_dials(data: dict, state: dict[str, Situation], vetoes: dict[str, int], rng: random.Random | None = None, *,
@@ -540,18 +571,36 @@ def judge_dials(data: dict, state: dict[str, Situation], vetoes: dict[str, int],
       continue
     lost: dict[str, set] = {}
     best = None
-    for variant, dial, direction in sit.probes(category):
+    probes = sit.probes(category)
+    # Settings measured earlier that lie between the center and a probe (a finer step once tried, 2026-12-01): they
+    # are not driven as probes, but what the car already measured there can still move the dial; it never counts as
+    # a loss for the step.
+    probed, dials_probed = {v for v, _, _ in probes}, {dial for _, dial, _ in probes}
+    reach = []
+    for (c, ctx, variant) in sorted(data):
+      values = decode(category, variant) if (c, ctx) == (category, context) and variant not in probed else None
+      if values is None:
+        continue
+      moved = [k for k in values if abs(values[k] - sit.center[k]) > 1e-9]
+      if len(moved) == 1 and moved[0] in dials_probed and abs(values[moved[0]] - sit.center[moved[0]]) < sit.step[moved[0]] - 1e-9:
+        reach.append((variant, moved[0], 0))
+    for variant, dial, direction in probes + reach:
+      earlier = direction == 0
       if blocked_by_veto(category, decode(category, variant), vetoed):
-        entry['probes'][variant] = 'vetoed by the driver'   # as slow as, or slower than, a setting the driver refused
-        lost.setdefault(dial, set()).add(direction)
+        if not earlier:
+          entry['probes'][variant] = 'vetoed by the driver'   # as slow as, or slower than, a setting the driver refused
+          lost.setdefault(dial, set()).add(direction)
         continue
       result = _pair(category, center_rows, data.get((category, context, variant), []), rng)
       if result is None:
-        entry['probes'][variant] = 'collecting'
+        if not earlier:
+          entry['probes'][variant] = 'collecting'
         continue
-      cg, cm, pg, pm, confidence = result
+      cg, cm, pg, pm, confidence, sure_gain = result
       gain = 1.0 - pg / cg if cg > 0 else 0.0
       extra = pm - cm
+      entry.setdefault('numbers', {})[variant] = {'gain': round(gain, 4), 'sure': round(confidence, 3),
+                                                   'sure_gain': round(sure_gain, 3)}
       ratio = (cg - pg) / extra if extra > 0 else math.inf   # gallons saved per extra minute (inf: costs no time)
       entry['probes'][variant] = (f'{100 * gain:+.1f}% fuel, {extra:+.2f} min/100 mi'
                                   + (f', {ratio:.3f} gal per extra minute' if extra > 0 else '') + f', {confidence:.0%} sure')
@@ -561,8 +610,8 @@ def judge_dials(data: dict, state: dict[str, Situation], vetoes: dict[str, int],
         # time-free savings first, then the most fuel per extra minute (the fuel-to-time ratio), then the most fuel
         elif best is None or (ratio, cg - pg) > (best[0], best[3]):
           best = (ratio, key, variant, cg - pg, extra, gain)
-      elif confidence < 1.0 - DIAL_CONFIDENCE or gain < MIN_GAIN:
-        lost.setdefault(dial, set()).add(direction)
+      elif sure_gain < LOST_BELOW and not earlier:
+        lost.setdefault(dial, set()).add(direction)   # unlikely to ever reach MIN_GAIN: this side of the dial is done
     if best is not None:
       pending.append(best)
       continue
@@ -584,7 +633,13 @@ def judge_dials(data: dict, state: dict[str, Situation], vetoes: dict[str, int],
       report[key]['status'] = f'{variant} saves {100 * gain:.1f}% but the time budget is used'
       continue
     sit = new[key]
-    sit.center = dict(decode(category, variant))
+    target = decode(category, variant)
+    for d in DIALS[category]:
+      # a win found inside the step (a setting measured earlier): the search goes on at that finer distance
+      moved = abs(target[d.key] - sit.center[d.key])
+      if 1e-9 < moved < sit.step[d.key] - 1e-9:
+        sit.step[d.key] = max(d.finest, moved)
+    sit.center = dict(target)
     # never below zero: a windowed start that measured "faster" in traffic must not bank minutes for a later move
     sit.cost_min_per_100mi = max(0.0, sit.cost_min_per_100mi + extra)
     sit.moves += 1
@@ -607,18 +662,72 @@ def engine(root: Path) -> str:
 
 def situation_miles(drives: list[list[dict]], season: str | None = None) -> dict[str, float]:
   """'category|context' -> miles per engaged hour spent in it (comma-driven stretches of the same season)."""
-  miles: dict[str, float] = {}
-  hours = 0.0
+  hours, use = situation_use(drives, season)
+  return {k: u['miles'] / hours for k, u in use.items()} if hours > 0 else {}
+
+
+def situation_use(drives: list[list[dict]], season: str | None = None) -> tuple[float, dict[str, dict[str, float]]]:
+  """(comma-driven hours, 'category|context' -> {'miles', 'episodes', 'gal'}) of the season's driving, under today's
+  contexts (situation_context)."""
+  hours, use = 0.0, {}
   for stretches in drives:
+    prev_tag, key = None, None
     for s in stretches:
-      if not isinstance(s, dict) or s.get('mode') == 'driver' or (season is not None and season_of(s.get('ambient_c')) != season):
+      if not isinstance(s, dict):
+        continue
+      tag = s.get('exp')
+      new_episode, prev_tag = tag != prev_tag, tag
+      if s.get('mode') == 'driver' or (season is not None and season_of(s.get('ambient_c')) != season):
         continue
       hours += (s.get('dur') or 0.0) / 3600.0
-      tag = s.get('exp')
-      if isinstance(tag, str) and tag.count('|') == 2:
-        key = '|'.join(tag.split('|')[:2])
-        miles[key] = miles.get(key, 0.0) + (s.get('m') or 0.0) / METERS_PER_MILE
-  return {k: m / hours for k, m in miles.items()} if hours > 0 else {}
+      if not isinstance(tag, str) or tag.count('|') != 2:
+        continue
+      category, context, _ = tag.split('|')
+      if new_episode or key is None:
+        key = f'{category}|{situation_context(category, context, s)}'
+      entry = use.setdefault(key, {'miles': 0.0, 'episodes': 0.0, 'gal': 0.0})
+      entry['miles'] += (s.get('m') or 0.0) / METERS_PER_MILE
+      entry['episodes'] += new_episode
+      entry['gal'] += s.get('obd_gal') or 0.0
+  return hours, use
+
+
+def testing_plan(drives: list[list[dict]], season: str | None, state: dict[str, Situation], report: dict[str, dict]) -> dict:
+  """How the on-road testing time is spent, per situation (read by the experimenter, experiment.DialExperimenter):
+    probe_share  how often a probe is driven instead of the center: more while a probe is ahead and nearly sure, less
+                 once every probe has lost (the learned setting drives, the others are still checked now and then);
+    parked       a probe could not get its minimum driving within PARK_AFTER_H engaged hours at the rate this season
+                 offers the situation: no probes, and no level-cruising turns, until the season changes;
+    weight       its share of the level-cruising turns: the share of the comma's fuel burned in it, less once settled.
+  Until 2026-12-01 every test took an equal turn and half of every situation's episodes were probes: after two weeks
+  Pulse and Glide under 60 mph had under 2 miles a side and the electric test 1.6 minutes."""
+  hours, use = situation_use(drives, season)
+  fuel = sum(u['gal'] for u in use.values())
+  plan = {}
+  for key in sorted(set(state) | {k for k in report if not k.startswith('_')}):
+    category = key.split('|')[0]
+    if category not in DIALS:
+      continue
+    entry = report.get(key, {})
+    u = use.get(key, {'miles': 0.0, 'episodes': 0.0, 'gal': 0.0})
+    share = u['gal'] / fuel if fuel > 0 else 0.0
+    settled = entry.get('status') == 'settled'
+    picked = 'chosen from' in str(entry.get('status', ''))   # its speed is picked from the measured MPG, no probes
+    sit = state.get(key) or new_situation(category)
+    probes = max(len(sit.probes(category)), 1)
+    per_episode = category in PER_EPISODE
+    rate = (u['episodes'] if per_episode else u['miles']) / hours if hours > 0 else 0.0
+    need = DIAL_MIN_EPISODES if per_episode else DIAL_MIN_MILES
+    hours_to_verdict = need / (rate * (1.0 - EXPLOIT) / probes) if rate > 0 else math.inf
+    numbers = entry.get('numbers', {})
+    leading = any(n['gain'] >= MIN_GAIN and n['sure'] >= LEADING_CONFIDENCE for n in numbers.values())
+    parked = (not picked and not settled and not numbers and hours >= PARK_MIN_HOURS and hours_to_verdict > PARK_AFTER_H)
+    plan[key] = {'probe_share': 0.0 if parked else PROBE_SHARE_LEADING if leading else PROBE_SHARE_SETTLED if settled
+                 else round(1.0 - EXPLOIT, 2),
+                 'parked': parked, 'weight': 0.0 if parked else round(max(share, MIN_WEIGHT) * (SETTLED_WEIGHT if settled else 1.0), 4),
+                 'fuel_share': round(share, 4),
+                 'hours_to_verdict': None if not math.isfinite(hours_to_verdict) else round(hours_to_verdict, 1)}
+  return {'hours': round(hours, 2), 'season': season, 'situations': plan}
 
 
 def load_drives(root: Path, since: str | None = None) -> list[list[dict]]:
@@ -650,7 +759,15 @@ def update(root: Path) -> dict:
   state = load_state(root / 'experiments.json')
   dial_report = {}
   if engine(root) == 'dials':
-    state, dial_report = judge_dials(data, state, load_vetoes(root / 'vetoes.json'), situation_miles_per_hour=miles_per_hour)
+    vetoes, moves = load_vetoes(root / 'vetoes.json'), {}
+    for _ in range(MAX_JUDGE_ROUNDS):
+      before = state_doc(state)
+      state, dial_report = judge_dials(data, state, vetoes, situation_miles_per_hour=miles_per_hour)
+      moves.update({k: r['status'] for k, r in dial_report.items() if str(r.get('status', '')).startswith('moved to')})
+      if state_doc(state) == before:
+        break
+    for key, text in moves.items():   # a later round reports the new center: keep what moved it there
+      dial_report[key].setdefault('moved', text)
   # cruising, uphill and downhill speeds are not dials any more: they are picked from the car's measured MPG at each
   # speed in that grade and condition (speed_curve.py), every stored drive, whoever drove
   from openpilot.starpilot.efficiency import speed_curve
@@ -662,7 +779,7 @@ def update(root: Path) -> dict:
     dial_report[key] = {'status': 'chosen from the measured MPG by speed', 'center': encode(key.split('|')[0], start_values(key.split('|')[0]))}
   doc = {'version': 1, 'winners': {k: r['winner'] for k, r in results.items() if r['winner']}, 'results': results,
          'corrections': corrections, 'season': season, 'budget': budget, 'dials': state_doc(state),
-         'dial_results': dial_report,
+         'dial_results': dial_report, 'testing': testing_plan(drives, season, state, dial_report),
          'speeds': speed_curve.condition_tables(all_drives, corrections, current_season(all_drives),
                                                 speed_curve.current_climate(all_drives),
                                                 mode=speed_curve.current_mode(all_drives))}
@@ -698,9 +815,14 @@ def report_lines(doc: dict) -> list[str]:
   b = doc.get('budget') or {}
   if b:
     lines.append(f"  time budget: {b.get('budget_min_per_hr', 0):g} min/hr, {b.get('left_min_per_hr', 0):g} left after the chosen variants")
+  plan = (doc.get('testing') or {}).get('situations') or {}
   for key, r in sorted((doc.get('dial_results') or {}).items()):
     if not key.startswith('_'):
-      lines.append(f"  dials {key:16s} {r.get('status', '?')}  [center {r.get('center')}]")
+      t = plan.get(key) or {}
+      how = ('' if not t or 'chosen from' in str(r.get('status')) else '  parked this season' if t.get('parked') else
+             f"  probes {100 * t.get('probe_share', 0):.0f}% of the time, {100 * t.get('fuel_share', 0):.0f}% of the fuel")
+      lines.append(f"  dials {key:16s} {r.get('status', '?')}  [center {r.get('center')}]{how}"
+                   + (f"  ({r['moved']})" if r.get('moved') and r.get('moved') != r.get('status') else ''))
   for key, r in sorted(doc.get('results', {}).items()):
     scores = ', '.join(f'{v} {x:.2f}' for v, x in r['gal_per_100mi'].items())
     lines.append(f"  {key:22s} {r['status']}  [gal/100mi: {scores}]")

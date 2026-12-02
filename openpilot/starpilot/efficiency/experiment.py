@@ -76,8 +76,20 @@ LIMIT_SPEED_MARGIN_MPS = 0.5 * MPH
 LIMIT_ACCEL_MARGIN = 0.15      # m/s^2: the car accelerating within this of the cap means the cap is what holds it
 # Situations whose setting is learned once for every speed (2026-11-25): split four ways by speed band, none of them
 # collected enough driving in a week to judge a single setting.
-POOLED = ('accelerate', 'follow', 'hold', 'stop', 'approach')
+POOLED = ('follow', 'hold', 'stop', 'approach')
 POOLED_CONTEXT = 'all'
+# Speeding up: one setting for an engine that is already running, one for electric driving (dials.ACCELERATE_CONTEXTS)
+ACCELERATE_ENGINE, ACCELERATE_EV = 'engine', 'ev'
+# The gap float behind a car (the follow dial g): the car holds its speed instead of speeding up after the car ahead
+# while the gap is less than g seconds over where the planner had settled. Never below FOLLOW_FLOAT_MIN_MPS (slow
+# traffic: an open gap there is an invitation), never while the car ahead is clearly leaving, and once the float is
+# used the car closes all the way back up before it floats again (no flicker at the edge, as the hold).
+FOLLOW_FLOAT_MIN_MPS = 25 * MPH
+FOLLOW_FLOAT_LEAVING_MPS = 1.5    # the car ahead pulling away faster than this: follow it
+FOLLOW_FLOAT_CLOSED_S = 0.1       # closed up again within this of the settled gap
+FOLLOW_SETTLED_MPS, FOLLOW_SETTLED_ACCEL = 0.3, 0.15   # speeds matched and steady: the gap now is the planner's own
+FOLLOW_SETTLE_TAU_S = 3.0
+FOLLOW_SETTLED_MAX_GAP_S = 3.5    # matched speeds further back than this are not a settled gap (replay 12-01: 6 s)
 # Closing on a slower car ahead ('approach'): lift off and coast early instead of holding speed and braking late.
 APPROACH_MIN_CLOSING_MPS = 2.0   # closing at least this fast on a moving car...
 APPROACH_END_CLOSING_MPS = 0.5   # ...until the speeds about match
@@ -130,8 +142,11 @@ def band(v: float) -> str:
   return next(name for top, name in SPEED_BANDS if v < top)
 
 
-def context_of(category: str, v: float) -> str:
-  """The situation's context: one for every speed (POOLED), else the speed band."""
+def context_of(category: str, v: float, engine_on: bool | None = None) -> str:
+  """The situation's context: one for every speed (POOLED), the engine's state for speeding up (an unknown state
+  counts as running: the cautious side for fuel), else the speed band."""
+  if category == 'accelerate':
+    return ACCELERATE_EV if engine_on is False else ACCELERATE_ENGINE
   return POOLED_CONTEXT if category in POOLED else band(v)
 
 
@@ -191,6 +206,7 @@ class Frame:
   engine_warm: bool = True      # the engine can stop by itself: Pulse and Glide and electric-only need it (host: coolant)
   lead_d_m: float = math.inf    # metres to the car ahead
   lead_v: float | None = None   # its speed, m/s
+  engine_on: bool | None = None # the engine is running (BlueDriver rpm); None without a reading
 
 
 @dataclass(frozen=True)
@@ -434,7 +450,7 @@ class Experimenter:
     if f.lead_gap_s < FOLLOW_GAP_S and f.v_ego > 5.0:
       return 'follow', context_of('follow', f.v_ego)
     if f.v_ego > 5.0 and f.a_ego > ACCELERATE_MIN_ACCEL and self._own_target(f) - f.v_ego > ACCELERATE_GAP_MPS:
-      return 'accelerate', context_of('accelerate', f.v_set)
+      return 'accelerate', context_of('accelerate', f.v_set, f.engine_on)
     if f.v_ego >= CRUISE_MIN_MPS and f.grade is not None and f.grade > GRADE_ENTER:
       return 'uphill', band(f.v_ego)
     if f.v_ego >= CRUISE_MIN_MPS and f.grade is not None and f.grade < -GRADE_ENTER:
@@ -451,6 +467,10 @@ class Experimenter:
       options.append(('ev', 'ev'))
     if not options:
       return None
+    return self._take_turn(options)
+
+  def _take_turn(self, options: list[tuple[str, str]]) -> tuple[str, str]:
+    """Which of the level-cruising experiments runs next: each in turn."""
     return options[self.cruise_turn % len(options)]
 
   def draw(self, category: str, context: str) -> str:
@@ -639,6 +659,58 @@ class DialExperimenter(Experimenter):
   speeds: dict | None = None
   cruise_over_mph: float = 0.0   # how far over the set speed a measured-better speed may be driven (the driver's choice)
   ep_set_mps: float = 0.0        # the set speed when the episode began
+  # The judge's test plan (experiments.json 'testing', experiment_learn.testing_plan): per 'category|context' how often
+  # a probe is driven instead of the center, whether the test is parked (it cannot finish this season: the center
+  # only) and how much of the level-cruising turns it gets. Without an entry: half probes, an equal turn.
+  testing: dict = field(default_factory=dict)
+  turns: dict[str, int] = field(default_factory=dict)   # 'category|context' -> episodes started this drive
+  gap_ref: float | None = None   # the gap (s) the planner had settled at behind the car ahead
+  gap_closing: bool = False      # the gap float was used up: closing back to the settled gap
+  gap_over: float = 0.0          # the furthest the float let the gap open while following (its time, charged once)
+
+  def _testing(self, category: str, context: str) -> dict:
+    entry = self.testing.get(f'{category}|{context}') if isinstance(self.testing, dict) else None
+    return entry if isinstance(entry, dict) else {}
+
+  def _take_turn(self, options: list[tuple[str, str]]) -> tuple[str, str]:
+    """The level-cruising experiments take turns in proportion to their weight (where the fuel is and a verdict is
+    still open); parked ones only when nothing else applies."""
+    def weight(option) -> float:
+      w = self._testing(*option).get('weight', 1.0)
+      return float(w) if isinstance(w, (int, float)) and not isinstance(w, bool) and math.isfinite(w) and w > 0 else 0.0
+    live = [o for o in options if weight(o) > 0]
+    if not self.testing or not live:
+      return options[self.cruise_turn % len(options)]   # no plan yet (or all parked): each in turn
+    # the option furthest behind its share of the turns so far (ties: the order they are listed in)
+    return max(live, key=lambda o: weight(o) / (1.0 + self.turns.get(f'{o[0]}|{o[1]}', 0)))
+
+  def _follow_float(self, f: Frame, g: float, dt: float, following: bool) -> float | None:
+    """The gap float's throttle cap: 0.0 (hold the speed, do not speed up after the car ahead) while the gap is less
+    than g seconds over the gap the planner had settled at, None otherwise. The settled gap is learned only while
+    nothing holds the car back (speeds matched and steady), so the float cannot walk it outward. Braking is the
+    planner's, always."""
+    gap = f.lead_gap_s
+    if not following or not f.long_active or f.gas or f.brake or f.lead_v is None or not math.isfinite(gap):
+      self.gap_ref, self.gap_closing, self.gap_over = None, False, 0.0
+      return None
+    floating = g > 0 and self.gap_ref is not None and not self.gap_closing
+    if not floating:
+      if abs(f.v_ego - f.lead_v) < FOLLOW_SETTLED_MPS and abs(f.a_ego) < FOLLOW_SETTLED_ACCEL and gap <= FOLLOW_SETTLED_MAX_GAP_S:
+        self.gap_ref = gap if self.gap_ref is None else self.gap_ref + (gap - self.gap_ref) * min(dt / FOLLOW_SETTLE_TAU_S, 1.0)
+      if self.gap_ref is None or g <= 0:
+        self.gap_closing = False
+        return None
+    over = gap - self.gap_ref
+    if over >= g:
+      self.gap_closing = True
+    elif over <= FOLLOW_FLOAT_CLOSED_S:
+      self.gap_closing = False
+    if self.gap_closing or f.v_ego < FOLLOW_FLOAT_MIN_MPS or f.lead_v - f.v_ego > FOLLOW_FLOAT_LEAVING_MPS:
+      return None
+    if over > self.gap_over:
+      self.spent_s += over - self.gap_over   # a gap one second longer is one second later, once
+      self.gap_over = over
+    return 0.0
 
   def situation_state(self, category: str, context: str):
     from openpilot.starpilot.efficiency.dials import new_situation
@@ -660,7 +732,12 @@ class DialExperimenter(Experimenter):
     probes = [v for v, _, _ in Situation(values, sit.step).probes(category)
               if not blocked_by_veto(category, decode(category, v), vetoed) and
               (budget_ok or not slower_than(category, decode(category, v), values))]
-    if probes and self.rng.random() >= EXPLOIT:
+    plan = self._testing(category, context)
+    share = plan.get('probe_share')
+    share = 1.0 - EXPLOIT if not isinstance(share, (int, float)) or isinstance(share, bool) else min(max(float(share), 0.0), 0.9)
+    if plan.get('parked'):
+      share = 0.0   # this test cannot finish this season: its time goes to the ones that can
+    if probes and self.rng.random() >= 1.0 - share:
       fewest = min(self.tried.get(f'{key}|{v}', 0) for v in probes)
       return self.rng.choice([v for v in probes if self.tried.get(f'{key}|{v}', 0) == fewest])
     return center
@@ -722,6 +799,8 @@ class DialExperimenter(Experimenter):
     from openpilot.starpilot.efficiency.dials import decode, episode_time_s
     values = decode(ep.category, ep.variant)
     self.ep_set_mps = f.v_set
+    key = f'{ep.category}|{ep.context}'
+    self.turns[key] = self.turns.get(key, 0) + 1
     if values is None:
       return
     if ep.category == 'stop':
@@ -745,6 +824,8 @@ class DialExperimenter(Experimenter):
                                      f.long_active and not f.gas and not f.brake)
     else:
       self._hold_throttle(0.0, 0.0, dt, False)
+    following = values is not None and ep.category == 'follow'
+    float_cap = self._follow_float(f, values['g'] if following else 0.0, dt, following)
     if values is not None:
       eff = effect(ep.category, values, v_ego=f.v_ego, v_target=f.v_set, normal=normal_accel(f.v_ego),
                    below_target_mps=own_target - f.v_ego, climbing=self.hold_climbing,
@@ -770,7 +851,8 @@ class DialExperimenter(Experimenter):
       pulse_glide = eff.pulse_glide is not None
       tuning = eff.pulse_glide
     accel_max = eff.accel_max
-    if hold_cap is not None:
-      accel_max = hold_cap if accel_max is None else min(accel_max, hold_cap)
+    for cap in (hold_cap, float_cap):
+      if cap is not None:
+        accel_max = cap if accel_max is None else min(accel_max, cap)
     self._note_limiting(f, ceiling, accel_max, pulse_glide)
     return Plan(ceiling, bonus, accel_max, pulse_glide, ep.tag() if ep is not None else None, tuning)

@@ -77,10 +77,10 @@ def test_launch_rates_and_end_at_20_mph():
 
 
 def test_speeding_up_to_the_set_speed_is_learned_once_for_every_speed():
-  exp = Experimenter(winners={'accelerate|all': 'moderate'})
+  exp = Experimenter(winners={'accelerate|engine': 'moderate'})
   exp.rng.random = lambda: 0.99
   p = exp.sample(cruise(0.0, v=30 * MPH, v_set=50 * MPH, a_ego=0.5))
-  assert p.tag == 'accelerate|all|moderate' and p.accel_max == pytest.approx(0.9 * ex.normal_accel(30 * MPH))
+  assert p.tag == 'accelerate|engine|moderate' and p.accel_max == pytest.approx(0.9 * ex.normal_accel(30 * MPH))
   assert exp.spent_s > 0
 
 
@@ -165,23 +165,23 @@ def test_slower_variants_are_shares_of_normal_acceleration():
 
 
 def test_pressing_on_during_a_slower_variant_vetoes_it_after_two_times():
-  exp = Experimenter(winners={'accelerate|all': 'gentle'})
+  exp = Experimenter(winners={'accelerate|engine': 'gentle'})
   exp.rng.random = lambda: 0.99
   for drive in range(2):
     exp.episode = None
     p = exp.sample(cruise(drive * 100.0, v=20 * MPH, v_set=40 * MPH, a_ego=1.0))   # speeding up at the gentle cap
-    assert p.tag == 'accelerate|all|gentle'
+    assert p.tag == 'accelerate|engine|gentle'
     exp.sample(cruise(drive * 100.0 + 0.05, v=20 * MPH, v_set=40 * MPH, gas=True))
     exp.sample(cruise(drive * 100.0 + 0.1, v=20 * MPH, v_set=40 * MPH, gas=True))   # one veto per episode
-  assert exp.vetoes == {'accelerate|all|gentle': 2}
-  assert all(exp.draw('accelerate', 'all') != 'gentle' for _ in range(200))   # never offered there again
+  assert exp.vetoes == {'accelerate|engine|gentle': 2}
+  assert all(exp.draw('accelerate', 'engine') != 'gentle' for _ in range(200))   # never offered there again
 
 
 def test_a_press_while_the_slower_variant_is_not_holding_the_car_back_is_no_veto():
-  exp = Experimenter(winners={'accelerate|all': 'gentle'})
+  exp = Experimenter(winners={'accelerate|engine': 'gentle'})
   exp.rng.random = lambda: 0.99
   p = exp.sample(cruise(0.0, v=20 * MPH, v_set=40 * MPH, a_ego=0.3))   # speeding up well under the cap: not limiting
-  assert p.tag == 'accelerate|all|gentle'
+  assert p.tag == 'accelerate|engine|gentle'
   exp.sample(cruise(0.05, v=20 * MPH, v_set=40 * MPH, gas=True))
   assert exp.vetoes == {}
 

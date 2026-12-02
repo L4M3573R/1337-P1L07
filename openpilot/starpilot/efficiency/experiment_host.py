@@ -23,6 +23,7 @@ RELOAD_CHECK_S = 5.0   # efficiencyd judges the stored drives as the drive start
 DRIVER_PULSE_GLIDE = 'driver toggled pulse and glide'
 # The engine first stopped by itself at 61 C coolant (2026-11-19, -1 C outside, after a 10 min warm-up in Park); before
 # that it ran ~1600 rpm through a whole Pulse and Glide test. Warm from ENGINE_WARM_C, cold again only below ENGINE_COLD_C.
+ENGINE_ON_RPM = 50.0   # as efficiencyd: the BlueDriver's rpm at or above this is the engine running
 ENGINE_WARM_C = 65.0
 ENGINE_COLD_C = 50.0
 
@@ -60,6 +61,16 @@ def speeds(root: Path) -> dict:
     return {}
 
 
+def testing(root: Path) -> dict:
+  """The judge's test plan per situation (experiments.json 'testing'); {} until it has written one."""
+  try:
+    plan = json.loads((root / 'experiments.json').read_text()).get('testing')
+    situations = plan.get('situations') if isinstance(plan, dict) else None
+    return situations if isinstance(situations, dict) else {}
+  except (OSError, ValueError, TypeError, AttributeError):
+    return {}
+
+
 def pitch_zero(root: Path) -> float:
   """The constant nose-up reading of the pitch signal, as the judge last measured it (experiments.json)."""
   try:
@@ -89,6 +100,7 @@ class ExperimentHost:
     self.driver_pulse_glide = False
     self.we_turned_pulse_glide_on = False
     self.soc: float | None = None
+    self.engine_on: bool | None = None   # by the BlueDriver's rpm; None without a reading
     self.next_soc = 0.0
     self.engine_warm = False   # no BlueDriver coolant reading yet: treated as cold
     self.next_status = 0.0
@@ -105,7 +117,7 @@ class ExperimentHost:
     which = engine(root)
     vetoes = load_vetoes(root / 'vetoes.json')
     dials = load_state(root / 'experiments.json')
-    measured = {'speeds': speeds(root), 'cruise_over_mph': cruise_over_mph(root)}
+    measured = {'speeds': speeds(root), 'cruise_over_mph': cruise_over_mph(root), 'testing': testing(root)}
     if which == 'dials':
       self.exp = DialExperimenter(vetoes=vetoes, state=dials, **measured)
       self.shadow = None
@@ -147,10 +159,12 @@ class ExperimentHost:
     from openpilot.starpilot.efficiency.dials import load_state
     state = load_state(self.root_now / 'experiments.json')
     table = speeds(self.root_now)
+    plan = testing(self.root_now)
     for exp in (self.exp, self.shadow):
       if isinstance(exp, DialExperimenter):
         exp.state = dict(state)
         exp.speeds = table
+        exp.testing = plan
     self.pitch_zero = pitch_zero(self.root_now)
 
   def _read_soc(self, now: float) -> None:
@@ -163,9 +177,13 @@ class ExperimentHost:
       live = doc if isinstance(doc, dict) and doc.get('connected') else {}
       soc = live.get('soc')
       self.soc = float(soc) if isinstance(soc, (int, float)) and 0 <= soc <= 100 else None
+      rpm = live.get('rpm')
+      self.engine_on = (rpm >= ENGINE_ON_RPM if isinstance(rpm, (int, float)) and not isinstance(rpm, bool) and
+                        0 <= rpm <= 10000 else None)
       self.observe_coolant(live.get('coolant'))
     except Exception:
       self.soc = None
+      self.engine_on = None
 
   def observe_coolant(self, coolant) -> None:
     """Warm once the coolant reaches ENGINE_WARM_C; a missing reading keeps the last call (cold until one arrives)."""
@@ -201,7 +219,8 @@ class ExperimentHost:
                     float(cs.aEgo), bool(cs.leftBlinker or cs.rightBlinker),
                     stop_distance_m=stop_distance(stop_distance_m, lead), engine_warm=self.engine_warm,
                     lead_d_m=float(lead.dRel) if lead.present and math.isfinite(lead.dRel) else math.inf,
-                    lead_v=float(lead.vLead) if lead.present and math.isfinite(lead.vLead) else None)
+                    lead_v=float(lead.vLead) if lead.present and math.isfinite(lead.vLead) else None,
+                    engine_on=self.engine_on)
       plan = self.exp.sample(frame)
       if self.shadow is not None:
         shadow_plan = self.shadow.sample(frame)   # decides and logs only; its vetoes and time are never saved

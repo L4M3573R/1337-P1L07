@@ -427,3 +427,194 @@ def test_a_probe_that_is_ahead_but_not_sure_is_not_called_settled():
       break
   else:
     raise AssertionError('no seed gave a probe that was ahead but unsure')
+
+
+# ---- 2026-12-01: the gap float behind a car, speeding up by engine state, the test plan, a loss must be likely ----
+def _follow(t, *, v=30.0, lead_v=30.0, gap_s=1.8, a=0.0, v_set=33.0, **kw):
+  return Frame(t, v, v_set, True, lead_gap_s=gap_s, lead_d_m=gap_s * v, lead_v=lead_v, a_ego=a, **kw)
+
+
+def _floating(g=0.5, seed=7):
+  """A follow episode at gap float g, the planner settled 1.8 s behind a car at the same speed."""
+  exp = DialExperimenter(rng=random.Random(seed), state={'follow|all': dl.Situation({'a': 1.0, 'g': g}, {'a': 0.2, 'g': 0.5})})
+  exp.rng.random = lambda: 0.0   # the center
+  for i in range(100):           # 5 s settled: the planner's own gap is learned
+    plan = exp.sample(_follow(i * 0.05))
+  assert plan.tag == f'follow|all|a1.00g{g:.2f}' and exp.gap_ref == pytest.approx(1.8, abs=0.02)
+  return exp
+
+
+def test_old_follow_settings_read_as_no_gap_float():
+  assert dl.decode('follow', 'a0.95') == {'a': 0.95, 'g': 0.0} and dl.normalized('follow', 'a0.95') == 'a0.95g0.00'
+  assert dl.decode('accelerate', 'a0.85') is None and dl.normalized('follow', 'smooth') == 'smooth'
+  rng = random.Random(40)
+  data = el.samples([tagged('follow|60+|a0.95', runs(rng, 4, 0.02)) + tagged('follow|all|a0.95g0.00', runs(rng, 4, 0.02))])
+  assert set(data) == {('follow', 'all', 'a0.95g0.00')} and len(data[('follow', 'all', 'a0.95g0.00')]) == 8
+
+
+def test_the_gap_may_open_before_the_car_speeds_up_after_the_car_ahead():
+  exp = _floating(g=0.5)
+  # the car ahead speeds up 1 m/s: normal driving would follow at once, the float holds the speed while the gap opens
+  plan = exp.sample(_follow(5.05, lead_v=31.0, gap_s=2.0))
+  assert plan.accel_max == 0.0
+  plan = exp.sample(_follow(5.10, lead_v=31.0, gap_s=2.35))   # past 0.5 s over the settled gap: close up, normally
+  assert plan.accel_max is None and exp.gap_closing
+  plan = exp.sample(_follow(5.15, lead_v=31.0, gap_s=2.1, a=0.5))   # still closing: no float at the edge (no flicker)
+  assert plan.accel_max is None
+  plan = exp.sample(_follow(5.20, lead_v=31.0, gap_s=1.85, a=0.3))  # closed up again: the next opening floats
+  assert plan.accel_max == 0.0 and not exp.gap_closing
+  assert exp.spent_s == pytest.approx(0.2, abs=0.01)   # the 0.2 s the float itself let the gap open, charged once
+
+
+def test_the_float_cannot_walk_the_settled_gap_outward():
+  exp = _floating(g=0.5)
+  for i in range(400):   # 20 s floating 0.4 s over the settled gap, speeds matched: the settled gap stays where it was
+    plan = exp.sample(_follow(5.05 + i * 0.05, gap_s=2.2))
+  assert plan.accel_max == 0.0 and exp.gap_ref == pytest.approx(1.8, abs=0.02)
+
+
+def test_no_gap_float_in_slow_traffic_or_behind_a_car_that_is_leaving_or_before_the_gap_is_known():
+  exp = _floating(g=0.5)
+  assert exp.sample(_follow(5.05, lead_v=33.0, gap_s=2.0)).accel_max is None        # pulling away 3 m/s: follow it
+  slow = DialExperimenter(rng=random.Random(8), state={'follow|all': dl.Situation({'a': 1.0, 'g': 0.5}, {'a': 0.2, 'g': 0.5})})
+  slow.rng.random = lambda: 0.0
+  for i in range(100):
+    slow.sample(_follow(i * 0.05, v=9.0, lead_v=9.0, v_set=20.0))
+  assert slow.sample(_follow(5.05, v=9.0, lead_v=9.5, gap_s=2.0, v_set=20.0)).accel_max is None   # 20 mph: never
+  fresh = DialExperimenter(rng=random.Random(9), state={'follow|all': dl.Situation({'a': 1.0, 'g': 0.5}, {'a': 0.2, 'g': 0.5})})
+  fresh.rng.random = lambda: 0.0
+  assert fresh.sample(_follow(0.0, lead_v=31.0, gap_s=2.0, a=0.4)).accel_max is None   # not settled yet: no reference
+  for i in range(100):   # speeds matched 4 s behind a car: too far back to be the planner's settled gap
+    fresh.sample(_follow(0.05 + i * 0.05, gap_s=4.0))
+  assert fresh.gap_ref is None
+
+
+def test_a_gas_press_while_the_gap_floats_rules_the_float_out():
+  exp = _floating(g=0.5)
+  for i in range(5):
+    exp.sample(_follow(5.05 + i * 0.05, lead_v=31.0, gap_s=2.0 + 0.02 * i))
+  exp.sample(_follow(5.35, lead_v=31.0, gap_s=2.1, gas=True))
+  assert exp.vetoes['follow|all|a1.00g0.50'] == el.VETO_LIMIT
+  assert exp.state['follow|all'].center == {'a': 1.0, 'g': 0.0}   # stepped back to no float for the rest of the drive
+
+
+def test_the_gap_float_counts_as_slower_and_normal_following_changes_nothing():
+  assert dl.costs_time('follow', {'a': 1.0, 'g': 0.5}) and not dl.costs_time('follow', {'a': 1.0, 'g': 0.0})
+  exp = _floating(g=0.0)
+  assert exp.sample(_follow(5.05, lead_v=31.0, gap_s=2.0)).accel_max is None
+
+
+def test_speeding_up_is_learned_apart_for_a_running_engine_and_for_electric():
+  for engine_on, context in ((True, 'engine'), (None, 'engine'), (False, 'ev')):
+    exp = DialExperimenter(rng=random.Random(10))
+    exp.rng.random = lambda: 0.0
+    plan = exp.sample(Frame(0.0, 30 * MPH, 50 * MPH, True, a_ego=0.5, engine_on=engine_on))
+    assert plan.tag == f'accelerate|{context}|a1.00e0.0'
+  # stored before the split: filed by what the engine was doing as the speed-up began
+  rng = random.Random(41)
+  old = [s | {'engine': share} for share in (0.9, 0.1) for s in tagged('accelerate|all|a1.00e0.0', runs(rng, 2, 0.05))]
+  data = el.samples([old[:2] + tagged('hold|all|d0.00k1.00', runs(rng, 1, 0.02)) + old[2:]])
+  assert {k[:2] for k in data if k[0] == 'accelerate'} == {('accelerate', 'engine'), ('accelerate', 'ev')}
+  assert dl.load_state(None) == {}
+
+
+def test_a_probe_that_is_only_behind_so_far_does_not_halve_the_step():
+  # 2 % better on very noisy driving: under the 3 % bar, but far from ruled out
+  noisy = _data(random.Random(42), 'u1.00', {'u2.00': (0.0392, 56.0)}, n=40)
+  for rows in noisy.values():
+    rows[:] = [r._replace(gal=r.gal * random.Random(i).uniform(0.4, 1.6)) for i, r in enumerate(rows)]
+  sit = dl.Situation({'u': 1.0}, {'u': 1.0})
+  state, report = el.judge_dials(noisy, {'cruise|60+': sit}, {})
+  numbers = report['cruise|60+']['numbers']['u2.00']
+  assert numbers['sure_gain'] >= el.LOST_BELOW and state['cruise|60+'].step['u'] == 1.0
+  # clearly no better: that side is done and the step halves (as before)
+  flat = _data(random.Random(11), 'u1.00', {'u2.00': (0.0405, 56.0), 'u0.00': (0.0402, 55.0)})
+  state, _ = el.judge_dials(flat, {'cruise|60+': dl.Situation({'u': 1.0}, {'u': 1.0})}, {})
+  assert state['cruise|60+'].step['u'] == 0.5
+
+
+def _plan_drives(rng, tags_miles, hours=4.0):
+  """One season's comma driving: {tag: miles}, padded with untagged stretches to the given hours."""
+  drive, seconds = [], 0.0
+  for tag, miles in tags_miles.items():
+    part = tagged(tag, runs(rng, max(int(miles * 4), 1), 0.02, seconds_per_mile=60.0))
+    seconds += sum(s['dur'] for s in part)
+    drive += part
+  filler = runs(rng, 1, 0.02, seconds_per_mile=60.0)[0]
+  drive.append(filler | {'dur': max(hours * 3600.0 - seconds, 0.0), 'm': 0.0, 'obd_gal': 0.0})
+  return [drive]
+
+
+def test_the_test_plan_parks_what_cannot_finish_and_sends_the_time_where_the_fuel_is():
+  rng = random.Random(43)
+  drives = _plan_drives(rng, {'hold|all|d0.00k1.00': 20.0, 'follow|all|a1.00g0.00': 60.0, 'ev|ev|a0.75': 0.5,
+                              'pulse_glide|30-45|b0.0p1.00g0.00': 6.0})
+  state = {k: dl.new_situation(k.split('|')[0]) for k in ('hold|all', 'follow|all', 'ev|ev', 'pulse_glide|30-45')}
+  report = {'hold|all': {'status': 'searching', 'numbers': {'d1.00k1.00': {'gain': 0.05, 'sure': 0.9, 'sure_gain': 0.6}}},
+            'follow|all': {'status': 'settled', 'numbers': {'a0.80g0.00': {'gain': -0.02, 'sure': 0.1, 'sure_gain': 0.0}}},
+            'ev|ev': {'status': 'collecting'}, 'pulse_glide|30-45': {'status': 'searching'}}
+  plan = el.testing_plan(drives, None, state, report)['situations']
+  assert plan['ev|ev']['parked'] and plan['ev|ev']['probe_share'] == 0.0 and plan['ev|ev']['weight'] == 0.0
+  assert not plan['pulse_glide|30-45']['parked'] and plan['pulse_glide|30-45']['probe_share'] == 0.5
+  assert plan['hold|all']['probe_share'] == el.PROBE_SHARE_LEADING       # ahead and nearly sure: resolve it
+  assert plan['follow|all']['probe_share'] == el.PROBE_SHARE_SETTLED     # learned: applied, still checked
+  assert plan['hold|all']['weight'] > plan['pulse_glide|30-45']['weight'] > 0
+  # too little of the season driven to know the rates: nothing is parked yet
+  early = el.testing_plan(_plan_drives(rng, {'ev|ev|a0.75': 0.1}, hours=1.0), None, {'ev|ev': dl.new_situation('ev')},
+                          {'ev|ev': {'status': 'collecting'}})['situations']
+  assert not early['ev|ev']['parked']
+
+
+def test_the_experimenter_follows_the_test_plan():
+  plan = {'cruise|60+': {'probe_share': 0.2, 'parked': False, 'weight': 0.1},
+          'hold|all': {'probe_share': 0.7, 'parked': False, 'weight': 0.3},
+          'pulse_glide|60+': {'probe_share': 0.0, 'parked': True, 'weight': 0.0}}
+  exp = DialExperimenter(rng=random.Random(12), testing=plan)
+  draws = [exp.draw('hold', 'all') for _ in range(2000)]
+  assert 0.65 < sum(d != 'd0.00k1.00' for d in draws) / len(draws) < 0.75
+  draws = [exp.draw('cruise', '60+') for _ in range(2000)]
+  assert 0.15 < sum(d != 'u0.00' for d in draws) / len(draws) < 0.25
+  assert {exp.draw('pulse_glide', '60+') for _ in range(200)} == {'b0.0p1.00g0.00'}   # parked: the center only
+  # the level-cruising turns: three to hold for every one to cruise, none to the parked Pulse and Glide
+  options = [('pulse_glide', '60+'), ('cruise', '60+'), ('hold', 'all')]
+  picks = []
+  for _ in range(40):
+    pick = exp._take_turn(options)
+    picks.append(pick[0])
+    exp.turns[f'{pick[0]}|{pick[1]}'] = exp.turns.get(f'{pick[0]}|{pick[1]}', 0) + 1
+  assert 'pulse_glide' not in picks and 2.5 < picks.count('hold') / picks.count('cruise') < 3.5
+  assert DialExperimenter()._take_turn(options) == options[0]   # no plan yet: each in turn, as before
+
+
+def test_the_judge_walks_on_with_the_stored_driving_and_writes_the_test_plan(tmp_path):
+  import json as _json
+  rng = random.Random(44)
+  # hold: the 1 mph dip is clearly worse, half a mph clearly better: one judging halves the step and then moves
+  for d in range(5):
+    drive = (tagged('hold|all|d0.00k1.00', runs(rng, 10, 0.020, seconds_per_mile=55.4)) +
+             tagged('hold|all|d1.00k1.00', runs(rng, 10, 0.0215, seconds_per_mile=55.6)) +
+             tagged('hold|all|d0.50k1.00', runs(rng, 10, 0.0185, seconds_per_mile=55.5)))
+    doc = {'version': 1, 'drive': f'20261201-10000{d}-1', 'stretches': [s | {'ambient_c': 3.0} for s in drive]}
+    (tmp_path / 'drives').mkdir(exist_ok=True)
+    (tmp_path / 'drives' / f"{doc['drive']}.json").write_text(_json.dumps(doc))
+  (tmp_path / 'experiment.json').write_text(_json.dumps({'mode': 'on', 'engine': 'dials'}))
+  doc = el.update(tmp_path)
+  hold = doc['dials']['hold|all']
+  # ...and, with a full mph and no dip both worse than the new center, the step halves again: three rounds, one update
+  assert hold['center']['d'] == 0.5 and hold['step']['d'] == 0.25 and hold['moves'] == 1
+  assert 'moved to d0.50k1.00' in doc['dial_results']['hold|all']['moved']
+  assert doc['testing']['situations']['hold|all']['fuel_share'] == pytest.approx(1.0)
+  assert any('hold|all' in line and 'moved to d0.50k1.00' in line for line in el.report_lines(doc))
+
+
+def test_what_was_measured_at_a_finer_step_still_moves_the_dial():
+  # the dials start over at the first step (1 mph): the half mph dip measured before is between the center and the
+  # probe, clearly better, and wins without being driven again; the 1 mph probe is still short of driving
+  data = _hold_drives(random.Random(45), [(8, 0.019, 65.0)], [(8, 0.0175, 65.0)])
+  state, report = el.judge_dials(data, {}, {}, situation_miles_per_hour={'hold|all': 30.0})
+  assert report['hold|all']['probes']['d1.00k1.00'] == 'collecting'
+  assert state['hold|all'].center == {'d': 0.5, 'k': 1.0} and state['hold|all'].step['d'] == 0.5   # on at that distance
+  # a clearly worse one measured earlier is no loss for the step: only the probes halve it
+  worse = _hold_drives(random.Random(46), [(8, 0.019, 65.0)], [(8, 0.021, 65.0)])
+  state, _ = el.judge_dials(worse, {}, {})
+  assert state['hold|all'].center == {'d': 0.0, 'k': 1.0} and state['hold|all'].step['d'] == 1.0
