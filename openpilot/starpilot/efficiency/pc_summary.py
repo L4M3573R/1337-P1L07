@@ -139,18 +139,31 @@ def pump_tanks(local: Path) -> list[dict]:
   return out
 
 
+FILL_LEVEL_SLACK_GAL = 0.5   # how much fuller or emptier one fill-up can stop than another (the gauge after the
+                             # three fills so far: 96.5, 89.8 and 95.3 %, about 0.8 gal apart)
+
+
 def pump_scale(tanks: list[dict]) -> dict | None:
   """How far the BlueDriver's fuel count is from the pump, from the receipts: {'scale': pump gallons per BlueDriver
-  gallon (the median over the receipts), 'reads_low': the same as a share, 'receipts': how many}. A BlueDriver MPG
-  divided by 'scale' is the MPG the pump would show. None without a usable receipt. Comparisons between settings or
-  drivers do not need it (both sides are measured the same way); every MPG figure on its own does."""
-  ratios = [t['pump_gal'] / t['bluedriver_gal'] for t in tanks if t.get('bluedriver_gal') and t.get('pump_gal')]
-  ratios = [r for r in ratios if 0.8 <= r <= 1.6]   # outside that a receipt or the tank's span is wrong
-  if not ratios:
+  gallon, 'reads_low': the same as a share, 'plus_minus': how uncertain that share is, 'receipts': how many}. A
+  BlueDriver MPG divided by 'scale' is the MPG the pump would show. None without a usable receipt.
+
+  It is the total over all the receipts, not tank by tank. One receipt is what the tank burned only if both of its
+  fills stopped at the same level, and they do not: the 11-23 fill stopped 6 points short of the fills around it, so
+  that tank read 11 % low and the next one 18 %. Summed, a short fill between two tanks cancels; only the first and
+  the last fill of each unbroken run of tanks still count, about FILL_LEVEL_SLACK_GAL each, a share that shrinks
+  with every receipt. Comparisons between settings or drivers do not need any of this (both sides are measured the
+  same way); every MPG figure on its own does."""
+  usable = [t for t in tanks if t.get('bluedriver_gal') and t.get('pump_gal') and 0.8 <= t['pump_gal'] / t['bluedriver_gal'] <= 1.6]
+  if not usable:   # outside that range a receipt or the tank's span is wrong
     return None
-  ratios.sort()
-  scale = ratios[len(ratios) // 2] if len(ratios) % 2 else (ratios[len(ratios) // 2 - 1] + ratios[len(ratios) // 2]) / 2
-  return {'scale': round(scale, 4), 'reads_low': round(1.0 - 1.0 / scale, 3), 'receipts': len(ratios)}
+  pump, counted = sum(t['pump_gal'] for t in usable), sum(t['bluedriver_gal'] for t in usable)
+  starts = {t.get('since') for t in usable}
+  runs = sum(1 for t in usable if t.get('filled') not in starts)   # unbroken runs of tanks: each ends on a fill no tank starts from
+  scale = pump / counted
+  return {'scale': round(scale, 4), 'reads_low': round(1.0 - 1.0 / scale, 3),
+          'plus_minus': round(FILL_LEVEL_SLACK_GAL * max(runs, 1) / pump, 3), 'receipts': len(usable),
+          'pump_gal': round(pump, 3), 'bluedriver_gal': round(counted, 2)}
 
 
 def summarize(local: Path, host: str | None, gas_price: float | None = None, tank_gal: float = trips.TANK_GAL) -> dict:
@@ -225,8 +238,9 @@ def main():
   ps = out['pump_scale']
   if ps and n:
     at_pump = [round(v / ps['scale'], 1) if v else None for v in (out['you_avg'][-1], out['comma_avg'][-1])]
-    print(f"  at the pump that is about: you {at_pump[0]} | comma {at_pump[1]} "
-          f"(the BlueDriver reads {100 * ps['reads_low']:.0f} % low over {ps['receipts']} receipt{'s' if ps['receipts'] != 1 else ''})")
+    print(f"  at the pump that is about: you {at_pump[0]} | comma {at_pump[1]} (the BlueDriver reads "
+          f"{100 * ps['reads_low']:.0f} % low, give or take {100 * ps['plus_minus']:.0f}, over {ps['receipts']} "
+          f"receipt{'s' if ps['receipts'] != 1 else ''}: {ps['pump_gal']} gal at the pump, {ps['bluedriver_gal']} counted)")
   print('\n'.join(learner.report_lines(out['learner'])))
   print('\n'.join(speed_curve.report_lines(out['speed_curve'])))
   print('\n'.join(speed_curve.condition_lines(out['speed_conditions'])))

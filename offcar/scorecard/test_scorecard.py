@@ -93,7 +93,10 @@ def test_the_curve_tally():
             curve(5, 'too slow', slowed=True), curve(6, 'turn', slowed=True), ev('logMessage', 7, text='"curve_map" not json')]:
     c.add(e)
   s = curves.summarize(c.finish())
-  assert s == {'needed': 3, 'needed_slowed': 1, 'needed_not_on_map': 1, 'fine': 2, 'fine_slowed': 1, 'turns_skipped': 1}
+  by = s.pop('by_verdict')
+  assert s == {'needed': 2, 'needed_slowed': 1, 'needed_not_on_map': 0, 'manual': 1, 'manual_slowed': 0,
+               'fine': 2, 'fine_slowed': 1, 'turns_skipped': 1}
+  assert by['too fast'] == [1, 1] and by['turn'] == [1, 1] and by['struggled'] == [1, 0]
 
 
 def test_the_verdicts_need_enough_and_a_clear_result():
@@ -137,4 +140,4 @@ def test_the_scorecard_adds_drives_up(tmp_path):
   text = service.scorecard({'r1': doc, 'r0': old}, now=now)
   assert 'drives read: 2 (1 in the last 30 days)' in text
   assert 'collecting: 1 of 30 turns' in text and 'collecting: 2 of 30 turns' in text
-  assert 'the map plan slowed for 1 of 1 (100 %)' in text
+  assert 'the map plan slowed for 1 of 1 (100 %)' in text and 'the driver slowed by hand' in text

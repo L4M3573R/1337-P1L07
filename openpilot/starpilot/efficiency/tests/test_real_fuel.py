@@ -231,11 +231,18 @@ def test_recorder_reads_the_engine_state_from_the_bluedriver(tmp_path):
     assert rec.obd_engine is None
 
 
-def test_the_pump_scale_is_the_median_over_usable_receipts():
+def test_the_pump_scale_is_the_total_over_the_receipts_with_its_uncertainty():
   from openpilot.starpilot.efficiency.pc_summary import pump_scale
   assert pump_scale([]) is None
   assert pump_scale([{'pump_gal': 8.757, 'bluedriver_gal': None}]) is None
-  got = pump_scale([{'pump_gal': 8.757, 'bluedriver_gal': 7.79}, {'pump_gal': 8.657, 'bluedriver_gal': 7.10},
-                    {'pump_gal': 9.0, 'bluedriver_gal': 3.0}])        # a receipt entered against the wrong tank: ignored
-  assert got['receipts'] == 2 and abs(got['scale'] - (8.757 / 7.79 + 8.657 / 7.10) / 2) < 1e-3
-  assert 0.14 < got['reads_low'] < 0.16      # 48.9 mpg by the BlueDriver is about 41.7 at the pump
+  t1 = {'since': 'a', 'filled': 'b', 'pump_gal': 8.757, 'bluedriver_gal': 7.79}    # alone: 11 % low
+  t2 = {'since': 'b', 'filled': 'c', 'pump_gal': 8.657, 'bluedriver_gal': 7.10}    # alone: 18 % low (the fill between stopped short)
+  wrong = {'since': 'x', 'filled': 'y', 'pump_gal': 9.0, 'bluedriver_gal': 3.0}    # entered against the wrong tank: ignored
+  got = pump_scale([t1, t2, wrong])
+  assert got['receipts'] == 2 and abs(got['scale'] - 17.414 / 14.89) < 1e-3
+  assert 0.14 < got['reads_low'] < 0.15          # 48.9 mpg by the BlueDriver is about 41.8 at the pump
+  assert abs(got['plus_minus'] - 0.5 / 17.414) < 1e-3   # one unbroken run of tanks: its two end fills
+  one = pump_scale([t1])
+  assert one['plus_minus'] > got['plus_minus']   # more receipts, less doubt
+  apart = pump_scale([t1, {**t2, 'since': 'q'}])
+  assert abs(apart['plus_minus'] - 2 * 0.5 / 17.414) < 1e-3   # two separate tanks: nothing cancels

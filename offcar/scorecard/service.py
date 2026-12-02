@@ -144,8 +144,10 @@ def scorecard(docs: dict[str, dict], now=None) -> str:
             f"  bar: {TURN_MIN}+ turns, good at least {100 * TURN_GOOD:.0f} % and {100 * TURN_GAIN:.0f} points above stock, not more early starts",
             f'  -> {turn_verdict(t)}',
             f"Turns at 20 mph and faster (no turn help today): {t['fast_turns']}; the map would have started {share(t['fast_map_would_start'], t['fast_turns'])}",
-            f"Map curve speed ({c['needed'] + c['fine']} curves judged, {c['turns_skipped']} signalled turns left out)",
-            f"  needed slowing: the map plan slowed for {share(c['needed_slowed'], c['needed'])}; {c['needed_not_on_map']} were not on the map",
+            f"Map curve speed ({c['needed'] + c['manual'] + c['fine']} curves judged, {c['turns_skipped']} signalled turns left out)",
+            f"  needed slowing (taken too fast, or the steering struggled): the map plan slowed for {share(c['needed_slowed'], c['needed'])}; "
+            f"{c['needed_not_on_map']} were not on the map",
+            f"  the driver slowed by hand: it would have slowed for {share(c['manual_slowed'], c['manual'])}",
             f"  fine as driven: it would have slowed for {share(c['fine_slowed'], c['fine'])}",
             f"  bar: {CURVE_MIN}+ curves that needed slowing, {100 * CURVE_CATCH:.0f} % caught, at most {100 * CURVE_FALSE:.0f} % slowed for nothing",
             f'  -> {curve_verdict(c)}', '']
