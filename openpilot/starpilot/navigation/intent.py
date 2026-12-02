@@ -122,6 +122,14 @@ def matching_turn_signal(sm, now_ns: int, *, supported: bool) -> bool:
 APPROACH_MAX_MPH = 45.0  # signalled above this, nothing is planned for a turn yet
 
 
+def _fix_age_s(fix, now_ns: int) -> float:
+  """How old the chosen GPS fix is, in seconds (0 when it cannot be told)."""
+  try:
+    return max(0.0, (now_ns - int(fix[1][0])) / 1e9)
+  except (TypeError, ValueError, IndexError):
+    return 0.0
+
+
 class TurnIntent:
   def __init__(self, params=None, cp=None):
     from openpilot.starpilot.lateral.auto_lane_change import steering_capable
@@ -163,7 +171,7 @@ class TurnIntent:
     finished on this blinker (into the turn lane). Never while a lane change is running. 2026-11-16: signalled at 36 mph,
     the turn logic woke below 20 mph with the road 21 m away and the car entered the turn at 18 mph."""
     from openpilot.starpilot.gps.source import select_source
-    from openpilot.starpilot.navigation.blinker_turns import LOOKUP_MAX_AGE_S, SIGNAL_AHEAD_M
+    from openpilot.starpilot.navigation.blinker_turns import LOOKUP_MAX_AGE_S, signal_limit
     side = 'left' if cs.leftBlinker else 'right'
     lane_change = current_desire in (log.Desire.laneChangeLeft, log.Desire.laneChangeRight)
     if lane_change:
@@ -177,10 +185,11 @@ class TurnIntent:
       gps = fix[1][1]
       if math.isfinite(gps.bearingDeg) and gps.speed > 1.0:
         heading = float(gps.bearingDeg)
-        self.map_finder.request(gps.latitude, gps.longitude, heading, side)
+        self.map_finder.request(gps.latitude, gps.longitude, heading, side, _fix_age_s(fix, now_ns), float(cs.vEgo))
       lookup = self.map_finder.latest(side)
     # keeps the signal distance and the heading at the blinker counting; above the cutoff it never turns
-    self.blinker_turn.update(now_ns / 1e9, side, cs.vEgo, heading, lookup, False, lead=_following(sm))
+    self.blinker_turn.update(now_ns / 1e9, side, cs.vEgo, heading, lookup, False, lead=_following(sm),
+                             yaw_rate=getattr(cs, 'yawRate', None))
     fresh = lookup is not None and 0.0 <= now_ns / 1e9 - lookup.t <= LOOKUP_MAX_AGE_S
     road = lookup.road if fresh else None
     distance = None
@@ -192,7 +201,7 @@ class TurnIntent:
       self.approach_reason = 'no mapped road on that side'
     else:
       distance = road.distance_m - max(0.0, cs.vEgo) * max(0.0, now_ns / 1e9 - lookup.t)
-      if self.blinker_turn.signal_m + distance > SIGNAL_AHEAD_M:
+      if self.blinker_turn.signal_m + distance > signal_limit(self.blinker_turn.blink_v):
         distance, self.approach_reason = None, 'mapped road too far for this blinker'
       else:
         self.approach_reason = 'slowing for the mapped road'
@@ -213,12 +222,12 @@ class TurnIntent:
       gps = fix[1][1]
       if math.isfinite(gps.bearingDeg) and gps.speed > 1.0:
         heading = float(gps.bearingDeg)
-        self.map_finder.request(gps.latitude, gps.longitude, heading, side)
+        self.map_finder.request(gps.latitude, gps.longitude, heading, side, _fix_age_s(fix, now_ns), float(cs.vEgo))
       lookup = self.map_finder.latest(side)
     was_turning = self.blinker_turn.turning
     decision = self.blinker_turn.update(now_ns / 1e9, side, cs.vEgo, heading, lookup,
                                         nudged_toward(side, cs.steeringPressed, cs.steeringTorque, getattr(cs, 'steeringAngleDeg', None)),
-                                        lead=_following(sm))
+                                        lead=_following(sm), yaw_rate=getattr(cs, 'yawRate', None))
     self.turn_distance = decision.distance_m
     self.shadow_turning, self.shadow_reason = decision.turning, decision.reason
     # for plannerd's turn speed (turn_speed.py): side, turn under way, distance to the side road and its angle
@@ -292,6 +301,7 @@ class TurnIntent:
       stop_predicted = bool(model_stop or plan.shouldStop)
       turn_mode = self._turn_mode(now_ns)
       timed = turn_mode == 'map'
+      timed_now = False   # the timed turn's state has been brought up to date this frame
       if not signaling:
         self.blinker_turn.update(now_ns / 1e9, None, cs.vEgo, None, None, False)
         self.shadow_turning, self.shadow_reason, self.shadow_start_m = False, '', None
@@ -304,6 +314,24 @@ class TurnIntent:
         except (KeyError, AttributeError, TypeError, ValueError) as e:  # slowing early is a nicety; never cost the turn
           from openpilot.starpilot.diagnostics.features import log_error
           log_error('turn_intent', e, where='approach')
+      elif (timed and cs.leftBlinker != cs.rightBlinker and math.isfinite(cs.vEgo) and
+            cs.vEgo >= APPROACH_MAX_MPH * CV.MPH_TO_MS):
+        # signalled at speed: nothing is planned yet, but the distance since the blinker keeps counting, so a road
+        # 300 m on is not taken for the one signalled for once the car has slowed (2026-11-17 review, finding 28)
+        self.blinker_turn.update(now_ns / 1e9, 'left' if cs.leftBlinker else 'right', cs.vEgo, None, None, False,
+                                 lead=_following(sm), yaw_rate=getattr(cs, 'yawRate', None))
+      elif (timed and cs.leftBlinker != cs.rightBlinker and math.isfinite(cs.vEgo) and cs.vEgo < 20 * CV.MPH_TO_MS and
+            str(cs.gearShifter) == 'drive'):
+        # Map mode under the cutoff: the turn's own state and the status for the turn speed are kept up BEFORE the
+        # gates below, which only hold the steering request back. They used to come after: a blind spot or a stop
+        # ended the status (the speed ceiling lifted mid-turn) and the stop at the line was never seen, so "pulling
+        # away from the stop" could not start a turn (2026-11-17 review, findings 18 and 27).
+        try:
+          self._timed_turn(sm, now_ns, cs)
+          timed_now = True
+        except (KeyError, AttributeError, TypeError, ValueError) as e:
+          from openpilot.starpilot.diagnostics.features import log_error
+          log_error('turn_intent', e, where='timed')
       elif turn_mode == 'shadow' and cs.leftBlinker != cs.rightBlinker:
         try:
           self._timed_turn(sm, now_ns, cs)  # decide and log only, on every blinker use; the old behavior still steers
@@ -360,7 +388,7 @@ class TurnIntent:
       if (cs.leftBlinker and cs.leftBlindspot) or (cs.rightBlinker and cs.rightBlindspot):
         self.blocked_by = 'blind spot'
         return current_desire
-      if timed and not self._timed_turn(sm, now_ns, cs):
+      if timed and not (self.blinker_turn.turning if timed_now else self._timed_turn(sm, now_ns, cs)):
         self.blocked_by = self.shadow_reason
         return current_desire
       self.source = 'map' if timed and self.blinker_turn.turning and self.turn_distance is not None else \

@@ -73,7 +73,18 @@ TRIGGER_M = 7.0   # ...plus this, so the turn starts ~1 s before the steering pa
 STOP_START_MAX_M = 35.0  # stopped this close to the mapped side road, with no car ahead: stopped at the line
 STOP_ROLL_M = 2.0        # pulling away from that stop: the turn starts after this much rolling
 STOPPED_MPS = 0.3
-SIGNAL_AHEAD_M = 150.0  # a mapped road further than this from where the blinker came on was not signalled for
+SIGNAL_AHEAD_M = 150.0  # a mapped road further than this from where the blinker came on was not signalled for...
+SIGNAL_AHEAD_S = 8.0    # ...or this many seconds of travel at the speed the blinker came on at, whichever is further:
+                        # at 55 mph people signal 200 m before the turn (the fixed 150 m was the 2026-11-17 review's
+                        # finding 28)
+YAW_RELEASE_MARGIN_DEG = 20.0  # a turn onto a mapped road is done once the car has turned its angle less this...
+YAW_RELEASE_MIN_DEG = 30.0     # ...but at least this (turn_speed.release_deg uses the same two numbers)
+
+
+def signal_limit(v_at_blinker: float | None) -> float:
+  """How far from where the blinker came on a mapped road can be and still be the one signalled for."""
+  v = v_at_blinker if isinstance(v_at_blinker, (int, float)) and math.isfinite(v_at_blinker) else 0.0
+  return max(SIGNAL_AHEAD_M, SIGNAL_AHEAD_S * max(v, 0.0))
 
 
 def trigger_distance(v_ego: float) -> float:
@@ -137,12 +148,20 @@ class MapTurnFinder:
     self.remote = remote
     self.request_path, self.result_path = request_path, result_path
     self._last_read = -math.inf
+    self._advance: OrderedDict = OrderedDict()   # request time -> metres the car had already driven past the fix
 
-  def request(self, latitude: float, longitude: float, bearing: float, side: str) -> None:
+  def request(self, latitude: float, longitude: float, bearing: float, side: str, age_s: float = 0.0, speed: float = 0.0) -> None:
+    """age_s, speed: how old the GPS fix is and how fast the car is going. The road search starts from where the
+    fix was taken; the car has driven on since (up to 22 m at 20 mph with a 2.5 s old fix), so the answer's
+    distance is shortened by that much when it is read (2026-11-17 review, finding 26)."""
     now = self.clock()
     if now - self._last_request < LOOKUP_PERIOD_S:
       return
     self._last_request = now
+    if math.isfinite(age_s) and math.isfinite(speed):
+      self._advance[now] = max(0.0, min(age_s, LOOKUP_MAX_AGE_S)) * max(speed, 0.0)
+      while len(self._advance) > 16:
+        self._advance.popitem(last=False)
     if self.remote:
       try:
         _write_json(self.request_path, {'t': now, 'latitude': latitude, 'longitude': longitude, 'bearing': bearing,
@@ -170,6 +189,10 @@ class MapTurnFinder:
       found = self._latest
     if found is None or found.side != side or self.clock() - found.t > LOOKUP_MAX_AGE_S:
       return None
+    advance = self._advance.get(found.t, 0.0)
+    if advance > 0.0 and found.road is not None:
+      import dataclasses
+      return dataclasses.replace(found, road=dataclasses.replace(found.road, distance_m=found.road.distance_m - advance))
     return found
 
   def lookup_now(self, t, latitude, longitude, bearing, side) -> Lookup:
@@ -244,11 +267,18 @@ class BlinkerTurn:
     self.stop_odo_m: float | None = None  # odo_m at the last stop with no car ahead (None: none, or queued behind a car)
     self.signal_m = 0.0  # driven since the blinker came on, not counting creep in a queue behind a car
     self.blink_heading: float | None = None  # heading when the blinker came on
+    self.blink_v: float | None = None  # speed when the blinker came on (how far ahead it can have been meant)
+    self.blink_turned_deg = 0.0  # turned since the blinker came on, from the car's yaw rate
+    self.turned_deg = 0.0  # turned since the turn began, from the car's yaw rate
+    self.release_deg = TURN_DONE_DEG
     self.map_done: str | None = None  # why this blinker takes no more mapped roads (it waits for a nudge)
 
   def update(self, t: float, side: str | None, v_ego: float, heading: float | None, lookup: Lookup | None,
-             nudged: bool, lead: bool = False) -> Decision:
-    """lead: the planner is following a car ahead (a stop behind it is a queue, not the line)."""
+             nudged: bool, lead: bool = False, yaw_rate: float | None = None) -> Decision:
+    """lead: the planner is following a car ahead (a stop behind it is a queue, not the line).
+    yaw_rate: the car's own, rad/s. With it a turn also ends by how far the car has turned, not only by the GPS
+    heading: a turn started from a stop had no heading to count from until the car moved, and a shallow turn never
+    reached the 70 degrees, so both stayed "turning" until the blinker went off (2026-11-17 review, finding 19)."""
     dt = 0.0 if self.last_t is None else max(0.0, min(t - self.last_t, 0.5))
     self.last_t = t
     if side is None or side != self.side:
@@ -258,6 +288,10 @@ class BlinkerTurn:
       if side is None:
         return Decision(False, '')
     self.odo_m += max(v_ego, 0.0) * dt
+    if self.blink_v is None:
+      self.blink_v = v_ego
+    yaw_step = math.degrees(yaw_rate) * dt if isinstance(yaw_rate, (int, float)) and math.isfinite(yaw_rate) else 0.0
+    self.blink_turned_deg += yaw_step
     if not lead:
       self.signal_m += max(v_ego, 0.0) * dt
     if self.blink_heading is None:
@@ -267,9 +301,10 @@ class BlinkerTurn:
     if self.turning:
       if self.start_heading is None:
         self.start_heading = heading  # started from a stop, where GPS has no heading: count from the first one
+      self.turned_deg += yaw_step
       turned = (heading is not None and self.start_heading is not None and
                 abs((heading - self.start_heading + 180.0) % 360.0 - 180.0) >= TURN_DONE_DEG)
-      if turned:
+      if turned or abs(self.turned_deg) >= self.release_deg:
         self.reset()
         self.last_t, self.side, self.map_done = t, side, 'turn done'
         return Decision(False, 'turn done')
@@ -283,12 +318,13 @@ class BlinkerTurn:
       # turns taken at 20-30 mph can be counted before anyone builds a turn mode for them. No distance is passed on:
       # nothing slows or steers for it.
       if (v_ego < FAST_TURN_MAX_MPS and self.map_done is None and lookup is not None and lookup.road is not None and
-          self.signal_m + lookup.road.distance_m <= SIGNAL_AHEAD_M and
+          self.signal_m + lookup.road.distance_m <= signal_limit(self.blink_v) and
           lookup.road.distance_m - max(0.0, v_ego * (t - lookup.t)) <= trigger_distance(v_ego)):
         return Decision(False, FAST_TURN_REASON)
       return Decision(False, 'above turn speed')
-    if (self.map_done is None and heading is not None and self.blink_heading is not None and
-        abs((heading - self.blink_heading + 180.0) % 360.0 - 180.0) >= TURN_DONE_DEG):
+    if self.map_done is None and (abs(self.blink_turned_deg) >= TURN_DONE_DEG or (
+        heading is not None and self.blink_heading is not None and
+        abs((heading - self.blink_heading + 180.0) % 360.0 - 180.0) >= TURN_DONE_DEG)):
       self.map_done = 'turned without the comma'
     if self.map_done is None and lookup is not None and lookup.road is not None:
       if lookup.t != self.lookup_t:
@@ -296,15 +332,15 @@ class BlinkerTurn:
       else:
         self.driven_m += max(v_ego, 0.0) * dt
       distance = lookup.road.distance_m - self.driven_m
-      if self.signal_m + distance > SIGNAL_AHEAD_M:
+      if self.signal_m + distance > signal_limit(self.blink_v):
         return self._nudge_or_wait(heading, nudged, 'map: road too far for this blinker, waiting for a nudge')
       if nudged and distance > trigger_distance(v_ego):
         return self._start(heading, 'nudge', None)  # the driver's turn comes first: a road the map does not have
       if distance <= trigger_distance(v_ego):
-        return self._start(heading, 'map: at the road', distance)
+        return self._start(heading, 'map: at the road', distance, lookup.road.angle_deg)
       rolled = self.odo_m - self.stop_odo_m if self.stop_odo_m is not None else None
       if rolled is not None and not lead and rolled >= STOP_ROLL_M and distance + rolled <= STOP_START_MAX_M:
-        return self._start(heading, 'map: pulling away from the stop', distance)
+        return self._start(heading, 'map: pulling away from the stop', distance, lookup.road.angle_deg)
       return Decision(False, 'map: waiting for the road', distance)
     if self.map_done is not None:
       # one blinker, one turn: after a turn (the comma's or the driver's) nothing more until the blinker goes off;
@@ -324,8 +360,11 @@ class BlinkerTurn:
   def _nudge_or_wait(self, heading, nudged, reason) -> Decision:
     return self._start(heading, 'nudge', None) if nudged else Decision(False, reason)
 
-  def _start(self, heading, reason, distance) -> Decision:
-    self.turning, self.start_heading = True, heading
+  def _start(self, heading, reason, distance, angle_deg=None) -> Decision:
+    self.turning, self.start_heading, self.turned_deg = True, heading, 0.0
+    # onto a mapped road: done after most of its angle; otherwise (a nudge) after a full TURN_DONE_DEG
+    self.release_deg = (max(YAW_RELEASE_MIN_DEG, abs(angle_deg) - YAW_RELEASE_MARGIN_DEG)
+                        if isinstance(angle_deg, (int, float)) and math.isfinite(angle_deg) else TURN_DONE_DEG)
     return Decision(True, reason, distance)
 
 

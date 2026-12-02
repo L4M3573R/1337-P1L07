@@ -382,3 +382,90 @@ def test_above_the_cutoff_it_only_says_where_the_map_would_have_turned():
   assert fast.reason == 'above turn speed'          # 36 mph: an exit or a lane change, not a turn
   none = BlinkerTurn().update(10.0, 'left', v, 70.0, Lookup(10.0, 'left', None, True), False)
   assert none.reason == 'above turn speed'
+
+
+# ---- 2026-12-02: the rest of the 2026-11-17 review's turn findings ----
+def test_a_turn_from_a_stop_ends_by_how_far_the_car_has_turned():
+  # no GPS heading at the stop and none usable for the first metres: the turn used to stay "turning" until the
+  # blinker went off
+  import math
+  turn = bt.BlinkerTurn()
+  assert turn.update(0.0, 'left', 3.0, None, lookup(0.0, 4.0), False).turning
+  rate = math.radians(30.0)            # 30 degrees a second
+  got = None
+  for i in range(1, 60):
+    got = turn.update(i * 0.05, 'left', 3.0, None, lookup(0.0, 4.0), False, yaw_rate=rate)
+    if not got.turning:
+      break
+  assert got.reason == 'turn done' and 2.2 < i * 0.05 < 2.6      # 70 degrees at 30 a second
+  assert turn.update(3.5, 'left', 3.0, None, lookup(3.5, 30.0), False, yaw_rate=0.0).reason == 'turn done, one turn per blinker'
+
+
+def test_a_shallow_mapped_turn_is_done_after_most_of_its_angle():
+  import math
+  turn = bt.BlinkerTurn()
+  fork = bt.Lookup(0.0, 'left', SideRoad(4.0, 40.0, 'street'), True)   # a 40 degree fork never reaches 70
+  assert turn.update(0.0, 'left', 5.0, 10.0, fork, False).turning
+  for i in range(1, 40):
+    got = turn.update(i * 0.05, 'left', 5.0, None, fork, False, yaw_rate=math.radians(20.0))
+    if not got.turning:
+      break
+  assert got.reason == 'turn done' and 1.4 < i * 0.05 < 1.7          # at 30 degrees (the angle less 20, at least 30)
+
+
+def test_turning_by_hand_counts_from_the_yaw_rate_too():
+  import math
+  turn = bt.BlinkerTurn()
+  for i in range(60):
+    got = turn.update(i * 0.05, 'left', 4.0, None, lookup(i * 0.05, None), False, yaw_rate=math.radians(40.0))
+  assert got.reason == 'turned without the comma, one turn per blinker'
+
+
+def test_the_signal_reaches_further_at_speed():
+  assert bt.signal_limit(5.0) == bt.SIGNAL_AHEAD_M and bt.signal_limit(None) == bt.SIGNAL_AHEAD_M
+  assert bt.signal_limit(25.0) == pytest.approx(200.0)                # 8 s at 56 mph
+  turn = bt.BlinkerTurn()
+  turn.update(0.0, 'left', 25.0, 0.0, None, False)                    # the blinker comes on at 56 mph
+  got = turn.update(0.05, 'left', 5.0, 0.0, lookup(0.05, 180.0), False)
+  assert got.reason == 'map: waiting for the road'                    # 180 m ahead: within reach at that speed
+  slow = bt.BlinkerTurn()
+  slow.update(0.0, 'left', 5.0, 0.0, None, False)
+  assert 'too far' in slow.update(0.05, 'left', 5.0, 0.0, lookup(0.05, 180.0), False).reason
+
+
+def test_an_old_gps_fix_shortens_the_distance(tmp_path):
+  import json
+  now = [100.0]
+  finder = bt.MapTurnFinder(clock=lambda: now[0], remote=True, request_path=tmp_path / 'req.json', result_path=tmp_path / 'res.json')
+  finder.request(41.0, -72.0, 90.0, 'left', age_s=2.0, speed=9.0)       # the fix is 2 s old at 20 mph: 18 m on
+  t = json.loads((tmp_path / 'req.json').read_text())['t']
+  (tmp_path / 'res.json').write_text(json.dumps(bt.lookup_to_doc(bt.Lookup(t, 'left', SideRoad(50.0, 90.0, 'street'), True))))
+  now[0] += 0.3
+  assert finder.latest('left').road.distance_m == pytest.approx(32.0)
+  fresh = bt.MapTurnFinder(clock=lambda: now[0], remote=True, request_path=tmp_path / 'req2.json', result_path=tmp_path / 'res2.json')
+  fresh.request(41.0, -72.0, 90.0, 'left')
+  t = json.loads((tmp_path / 'req2.json').read_text())['t']
+  (tmp_path / 'res2.json').write_text(json.dumps(bt.lookup_to_doc(bt.Lookup(t, 'left', SideRoad(50.0, 90.0, 'street'), True))))
+  now[0] += 0.3
+  assert fresh.latest('left').road.distance_m == pytest.approx(50.0)
+
+
+def test_map_mode_keeps_the_turn_state_and_status_while_a_gate_holds_the_steering(monkeypatch, turn_case):
+  # findings 18 and 27: a blind spot (or a stop) used to end the status, so the speed ceiling lifted mid-turn
+  from openpilot.cereal import log
+  from openpilot.starpilot.navigation import turn_speed
+  from openpilot.starpilot.navigation.intent import TurnIntent
+  from openpilot.starpilot.navigation.tests.test_signal_guidance import select
+  params, cp, sm = turn_case
+  monkeypatch.setattr(bt, 'mode', lambda path=None: 'map')
+  written = []
+  monkeypatch.setattr(turn_speed, 'write_status', lambda doc: written.append(doc))
+  sm['carState'].steeringPressed, sm['carState'].steeringTorque = True, 90.0     # a nudge: the turn starts
+  owner = TurnIntent(params, cp)
+  assert select(owner, sm) == log.Desire.turnLeft and written[-1]['turning'] is True
+  sm['carState'].leftBlindspot = True
+  owner._turn_status_ns = 0
+  assert select(owner, sm) == log.Desire.none                                  # the steering request is held back...
+  assert owner.blinker_turn.turning and written[-1]['turning'] is True          # ...the turn and its speed ceiling are not
+  sm['carState'].leftBlindspot = False
+  assert select(owner, sm) == log.Desire.turnLeft
