@@ -274,6 +274,8 @@ class TurnLearner:
     self.done = True   # no second sample until the blinker goes off
     if self.slowest_before < FROM_STOP_MPS:
       return None                                                           # from a stop: only the pull-away was seen
+    if self.min_v < FROM_STOP_MPS:
+      return None   # stopped partway through (a pedestrian, a gap in traffic): a stop, not a speed for this turn
     if self.driver_frames >= self.comma_frames:
       self.speeds.learn(self.side, self.sharp, self.min_v)                  # the driver's own speed
     elif self.braked:

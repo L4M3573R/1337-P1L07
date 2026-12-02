@@ -310,8 +310,11 @@ class Controls:
     if guard is None:
       return curvature
     try:
+      # a signalled turn the comma is steering is a maneuver like a lane change: the guard would take away up to
+      # 15 % of it between 18 and 20 mph (2026-11-17 review); a blinker alone still does not stand it down
+      turning = bool(getattr(self, '_turn_admitted', False) and CS.leftBlinker != CS.rightBlinker)
       result = guard.update(model_v2, curvature, CS.vEgo, lat_active=bool(CC.latActive),
-                            lane_change=model_v2.meta.laneChangeState != log.LaneChangeState.off)
+                            lane_change=turning or model_v2.meta.laneChangeState != log.LaneChangeState.off)
       self.curve_guard_log.observe({'active': result.active, 'inside': result.inside if result.active else ''},
                                    {'gap_m': result.gap_m, 'shift_m': result.shift_m, 'reason': result.reason,
                                     'v_ego': CS.vEgo, 'curvature': curvature, 'guarded': result.curvature})
@@ -331,8 +334,12 @@ class Controls:
         from openpilot.starpilot.diagnostics.features import ChangeLog
         self.turn_hold_log = ChangeLog('turn_no_push_back', min_gap_s=0.5)
       self.turn_hold_log.observe({'holding': limited != torque}, {'v_ego': CS.vEgo, 'steering_deg': CS.steeringAngleDeg})
+      # the controller is told on the next frame, so its integrator stops winding against a turn whose torque is
+      # being held at zero here (it pushed back when the hold lifted, 2026-11-17 review)
+      self._torque_held = limited != torque
       return limited
     except Exception:
+      self._torque_held = False
       return torque
 
   def _driver_yield(self, CS, CC, torque: float) -> float:
@@ -750,6 +757,7 @@ class Controls:
       lateral_ready=CC.latActive and not CS.steeringPressed and self.sm.all_checks(['modelV2', 'longitudinalPlan']),
       stopping=model_v2.action.shouldStop or long_plan.shouldStop, driver_braking=CS.brakePressed,
       blindspot=CS.leftBlindspot if direction < 0 else CS.rightBlindspot)
+    self._turn_admitted = bool(turn_admitted)
     rolling = math.isfinite(CS.vEgo) and CS.vEgo > max(0.1 * CV.MPH_TO_MS, self.CP.minSteerSpeed)
     assist_ready = (
       assist
@@ -936,7 +944,7 @@ class Controls:
       nnlc.set_plan(model_v2)
     self.LaC.turn_assist_maneuver = turn_admitted and direction * self.desired_curvature > 0.0
     steer, lateral_output, lac_log = self.LaC.update(
-      CC.latActive, CS, self.VM, lp, self.steer_limited_by_safety, self.desired_curvature,
+      CC.latActive, CS, self.VM, lp, self.steer_limited_by_safety or getattr(self, '_torque_held', False), self.desired_curvature,
       curvature_limited, lat_delay
     )
     actuators.torque = float(steer)

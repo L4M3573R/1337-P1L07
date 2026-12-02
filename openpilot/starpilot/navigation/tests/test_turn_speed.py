@@ -156,6 +156,20 @@ def test_a_turn_from_a_stop_teaches_no_speed():
   assert learner.learned == 0
 
 
+def test_a_turn_that_stops_partway_teaches_no_speed():
+  # 2026-12-02: rolling into the turn, then waiting mid-turn (a pedestrian, a gap in traffic), taught the 5 mph floor
+  speeds = TurnSpeeds({'right|square': [11 * MPH, 5]})
+  learner = TurnLearner(speeds)
+  rate = -math.radians(90.0) / 4.0
+  for i in range(200):
+    t = i * 0.05
+    v = 5.0 if t < 2.0 else 0.0 if t < 5.0 else 4.0          # rolls in, stands still, drives on
+    turning = (1.0 <= t < 2.0) or (5.0 <= t < 8.0)
+    assert learner.observe(t, 'right', v, rate if turning else 0.0, False, False, False, 90.0) is None
+  assert speeds.driver_speed('right', 'square') == pytest.approx(11 * MPH)
+  assert learner.learned == 0
+
+
 def test_a_comma_turn_with_no_pedal_never_lowers_the_speed():
   speeds = TurnSpeeds({'right|square': [11 * MPH, 5]})
   for _ in range(10):   # ten turns behind a slow car
