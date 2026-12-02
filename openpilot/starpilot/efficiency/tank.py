@@ -152,9 +152,15 @@ def main() -> None:
   parser = argparse.ArgumentParser(description="Show or seed the fill-up tracker")
   parser.add_argument("--seed-miles", type=float, help="miles driven since the last fill-up")
   parser.add_argument("--pump-gal", type=float, help="gallons from the receipt for the latest fill-up")
+  parser.add_argument("--repair-history", action="store_true",
+                      help="rebuild tank_history.json around the pump receipts (drops fills that never happened)")
   parser.add_argument("--since", help="drive id the ended tank began at (default: the previous pump entry's fill)")
   args = parser.parse_args()
   state = load()
+  if args.repair_history:
+    from openpilot.starpilot.efficiency.compare import repair_tank_history
+    print('\n'.join(repair_tank_history(default_path().parent)) or 'tank history: nothing to repair')
+    return
   if args.seed_miles is not None:
     if not math.isfinite(args.seed_miles) or args.seed_miles < 0:
       raise SystemExit("seed miles must be a non-negative number")

@@ -189,3 +189,30 @@ def test_stored_comparison_leaves_out_the_warm_up(tmp_path):
   c = stored_comparison(tmp_path)
   assert c.matched_miles == pytest.approx(6, rel=0.03)   # the warm miles only (on whatever speed scale the store uses)
   assert c.fuel_saving == pytest.approx(0.0, abs=1e-6) and c.comma_saving == pytest.approx(0.0, abs=1e-6)
+
+
+def test_fills_that_never_happened_are_removed_and_the_real_tank_is_whole_again(tmp_path):
+  # 2026-11-20..23: the range-jump detector logged four fills inside one real tank; the receipts say what was real
+  import json
+  from openpilot.starpilot.efficiency.compare import TANK_HISTORY, load_tank_history, repair_tank_history
+  _drive(tmp_path, '20261110-080000-1', 'driver', 12, 0.30)     # the driver's usual driving, before this tank
+  for day in (17, 19, 21, 22):
+    _drive(tmp_path, f'202611{day}-080000-1', 'chill', 12, 0.25)
+  _drive(tmp_path, '20261124-080000-1', 'chill', 12, 0.25)      # the next tank
+  (tmp_path / 'pump_fills.json').write_text(json.dumps([
+    {'filled_drive': '20261123-123558-8252', 'since_drive': '20261116-123954-1907', 'pump_gal': 8.757, 'at': '2026-11-23 17:39'}]))
+  fake = [{'ended': f'2026-11-{d}', 'fill_drive': None, 'tank_miles': 10.0, 'comma_miles': 6.0, 'matched_miles': 6.0,
+           'ready': True, 'comma_saving': -0.3} for d in ('20 16:52', '21 12:04', '21 13:54', '23 05:35')]
+  real = {'ended': '2026-11-23 12:35', 'fill_drive': '20261123-054314-2396', 'tank_miles': 12.0, 'comma_miles': 12.0,
+          'matched_miles': 12.0, 'ready': True, 'comma_saving': 0.1}
+  older = {'ended': '2026-11-16 12:39', 'fill_drive': None, 'tank_miles': 350.0, 'comma_miles': 100.0, 'matched_miles': 40.0,
+           'ready': True, 'comma_saving': 0.05}
+  (tmp_path / TANK_HISTORY).write_text(json.dumps([older] + fake + [real]))
+  did = repair_tank_history(tmp_path)
+  assert sum('never happened' in line for line in did) == 4
+  history = load_tank_history(tmp_path)
+  assert [e['ended'] for e in history] == ['2026-11-16 12:39', '2026-11-23 12:35']
+  assert history[0] == older                                      # the fill that began the tank is not touched
+  assert history[1]['fill_drive'] == '20261116-123954-1907' and history[1]['tank_miles'] == 48.0
+  assert history[1]['comma_miles'] == 48.0 and history[1]['pump_gal'] == 8.757
+  assert repair_tank_history(tmp_path) == []                      # and running it again changes nothing

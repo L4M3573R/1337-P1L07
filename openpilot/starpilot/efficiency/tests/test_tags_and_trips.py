@@ -149,3 +149,14 @@ def test_stretch_records_the_climate():
   assert r['climate'] == 'off' and r['set_f'] is None
   r = drive_document('d', drive(ambient_c=4.0))['stretches'][0]
   assert r['climate'] is None and r['cabin_f'] is None
+
+
+def test_fuel_sloshing_within_a_drive_is_not_a_fill_up():
+  # 2026-11-17 review: 31 "fill-ups" in three days, every 12-point swing between two stretch readings counted
+  hilly = [{'level0': 55.0, 'level1': 75.0, 'obd_gal': 0.1}, {'level0': 76.0, 'level1': 54.0, 'obd_gal': 0.1},
+           {'level0': 53.0, 'level1': 70.0, 'obd_gal': 0.1}, {'level0': 58.0, 'level1': 56.0, 'obd_gal': 0.1}]
+  after = [{'level0': 55.0, 'level1': 54.0, 'obd_gal': 0.1}]
+  filled = [{'level0': 95.0, 'level1': 93.0, 'obd_gal': 0.1}, {'level0': 94.0, 'level1': 92.0, 'obd_gal': 0.1}]
+  assert trips.fill_ups([(1.0, hilly), (2.0, after)]) == []
+  fills = trips.fill_ups([(1.0, hilly), (2.0, after), (3.0, filled)], tank_gal=12.0)
+  assert len(fills) == 1 and fills[0]['t'] == 3.0 and fills[0]['from_pct'] == 54.0 and fills[0]['to_pct'] == 94.5

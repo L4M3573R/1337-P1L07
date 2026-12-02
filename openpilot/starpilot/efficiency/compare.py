@@ -179,6 +179,73 @@ def record_finished_tank(root, tank, now: float | None = None) -> dict | None:
   return entry
 
 
+def _when(text) -> float | None:
+  """Seconds for a history 'ended' stamp ('2026-11-23 12:35') or a drive id ('20261123-123558-8252')."""
+  for form, cut in (('%Y-%m-%d %H:%M', 16), ('%Y%m%d-%H%M%S', 15)):
+    try:
+      return time.mktime(time.strptime(str(text)[:cut], form))
+    except (TypeError, ValueError):
+      continue
+  return None
+
+
+FILL_MATCH_S = 15 * 60   # a history entry this close to a receipt's fill is that fill
+
+
+def repair_tank_history(root=None, pump_log: list[dict] | None = None) -> list[str]:
+  """Rebuild the tank history around the pump receipts (tank.py --pump-gal), which are known real fills. An entry
+  that 'ended' in the middle of a receipt's tank was never a fill (the range-jump detector logged four between
+  2026-11-20 and 11-23): it goes. The entry of the real fill is recomputed over the whole tank, since the false
+  fills had cut it short. Tanks without a receipt are left alone. Returns a line for everything changed."""
+  from openpilot.starpilot.efficiency.ledger import Totals
+  from openpilot.starpilot.efficiency.store import KEY_SEPARATOR, _atomic_write, load_drives
+  from openpilot.starpilot.efficiency.tank import load_pump_log
+  root = _history_path(root).parent
+  history, did = load_tank_history(root), []
+  drives = load_drives(root, warm_only=True)
+  for receipt in (load_pump_log(root) if pump_log is None else pump_log):
+    since, filled = receipt.get('since_drive'), receipt.get('filled_drive')
+    t0, t1 = _when(since), _when(filled)
+    if t0 is None or t1 is None or t1 <= t0:
+      continue
+    keep, real = [], None
+    for entry in history:
+      t = _when(entry.get('ended'))
+      if t is not None and t0 + FILL_MATCH_S < t < t1 - FILL_MATCH_S:
+        did.append(f"removed a fill that never happened: {entry.get('ended')} ({entry.get('tank_miles')} mi 'tank')")
+        continue
+      if t is not None and abs(t - t1) <= FILL_MATCH_S:
+        real = entry
+      keep.append(entry)
+    history = keep
+    contexts: dict[tuple, Totals] = {}
+    miles = 0.0
+    for drive, distance, by_key in drives:
+      in_tank = since <= drive < filled
+      miles += distance / METERS_PER_MILE if in_tank else 0.0
+      for key, t in by_key.items():
+        parts = tuple(key.split(KEY_SEPARATOR))
+        who = parts[4] if len(parts) > 4 else ''
+        if who == 'driver' or (who in COMMA_MODES and in_tank):
+          contexts.setdefault(parts, Totals()).add_totals(t)
+    c = compare(contexts, COMMA_MODES)
+    fixed = {'ended': real['ended'] if real else time.strftime('%Y-%m-%d %H:%M', time.localtime(t1)), 'fill_drive': since,
+             'tank_miles': round(miles, 1), 'comma_miles': round(c.comma_miles, 1), 'matched_miles': round(c.matched_miles, 1),
+             'ready': c.ready, 'comma_saving': round(c.comma_saving, 4) if c.comma_saving is not None else None,
+             'pump_gal': receipt.get('pump_gal')}
+    if real is None:
+      history.append(fixed)
+      did.append(f"added the tank that ended {fixed['ended']}: {fixed['tank_miles']} mi")
+    elif any(real.get(k) != v for k, v in fixed.items()):
+      did.append(f"tank that ended {real.get('ended')}: {real.get('tank_miles')} mi -> {fixed['tank_miles']} mi over the whole tank")
+      real.clear()
+      real.update(fixed)
+  if did:
+    history.sort(key=lambda e: _when(e.get('ended')) or 0.0)
+    _atomic_write(_history_path(root), history[-MAX_TANK_HISTORY:])
+  return did
+
+
 def tank_headline(root=None, tank=None) -> str:
   """Settings tile: this tank's comma against the driver's usual driving, and how the last finished tank ended."""
   c = tank_comparison(root, tank)

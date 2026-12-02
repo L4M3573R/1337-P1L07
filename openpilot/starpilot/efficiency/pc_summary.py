@@ -139,6 +139,20 @@ def pump_tanks(local: Path) -> list[dict]:
   return out
 
 
+def pump_scale(tanks: list[dict]) -> dict | None:
+  """How far the BlueDriver's fuel count is from the pump, from the receipts: {'scale': pump gallons per BlueDriver
+  gallon (the median over the receipts), 'reads_low': the same as a share, 'receipts': how many}. A BlueDriver MPG
+  divided by 'scale' is the MPG the pump would show. None without a usable receipt. Comparisons between settings or
+  drivers do not need it (both sides are measured the same way); every MPG figure on its own does."""
+  ratios = [t['pump_gal'] / t['bluedriver_gal'] for t in tanks if t.get('bluedriver_gal') and t.get('pump_gal')]
+  ratios = [r for r in ratios if 0.8 <= r <= 1.6]   # outside that a receipt or the tank's span is wrong
+  if not ratios:
+    return None
+  ratios.sort()
+  scale = ratios[len(ratios) // 2] if len(ratios) % 2 else (ratios[len(ratios) // 2 - 1] + ratios[len(ratios) // 2]) / 2
+  return {'scale': round(scale, 4), 'reads_low': round(1.0 - 1.0 / scale, 3), 'receipts': len(ratios)}
+
+
 def summarize(local: Path, host: str | None, gas_price: float | None = None, tank_gal: float = trips.TANK_GAL) -> dict:
   points = trend.load_points(local)
   you, comma = [p.you_mpg for p in points], [p.comma_mpg for p in points]
@@ -172,6 +186,12 @@ def summarize(local: Path, host: str | None, gas_price: float | None = None, tan
   out['learner'] = learner.learn_stored(local)
   out['learner_ledger'] = learner_ledger(local, points)
   out['pump_tanks'] = pump_tanks(local)
+  out['pump_scale'] = pump_scale(out['pump_tanks'])
+  if out['pump_scale']:
+    scale = out['pump_scale']['scale']
+    for d in out['drives']:
+      d['you_mpg_at_pump'] = round(d['you_mpg'] / scale, 1) if d['you_mpg'] else None
+      d['comma_mpg_at_pump'] = round(d['comma_mpg'] / scale, 1) if d['comma_mpg'] else None
   out['levers'] = levers.report(local)
   try:
     out['health'] = json.loads((local / 'health.json').read_text())
@@ -201,7 +221,12 @@ def main():
   for tk in out['pump_tanks']:
     print(f"tank {tk['since']} .. {tk['filled']}: {tk['miles']} mi / {tk['pump_gal']} gal = {tk['mpg']} mpg real, comma drove " +
           f"{tk['comma_share']}, BlueDriver counted {tk['bluedriver_gal']} gal (reads low {tk['bluedriver_reads_low']})")
-  print('current averages: you', out['you_avg'][-1] if n else None, '| comma', out['comma_avg'][-1] if n else None)
+  print('current averages by the BlueDriver: you', out['you_avg'][-1] if n else None, '| comma', out['comma_avg'][-1] if n else None)
+  ps = out['pump_scale']
+  if ps and n:
+    at_pump = [round(v / ps['scale'], 1) if v else None for v in (out['you_avg'][-1], out['comma_avg'][-1])]
+    print(f"  at the pump that is about: you {at_pump[0]} | comma {at_pump[1]} "
+          f"(the BlueDriver reads {100 * ps['reads_low']:.0f} % low over {ps['receipts']} receipt{'s' if ps['receipts'] != 1 else ''})")
   print('\n'.join(learner.report_lines(out['learner'])))
   print('\n'.join(speed_curve.report_lines(out['speed_curve'])))
   print('\n'.join(speed_curve.condition_lines(out['speed_conditions'])))

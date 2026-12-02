@@ -7,6 +7,7 @@ limit as the road type. Fill-ups come from the tank level (BlueDriver PID 012F).
 """
 from __future__ import annotations
 
+import statistics
 import math
 from collections import defaultdict
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ from openpilot.starpilot.efficiency.compare import COMMA_MODES, METERS_PER_MILE
 from openpilot.starpilot.efficiency.ledger import BATTERY_KWH, GAL_PER_BATTERY_KWH
 
 TANK_GAL = 11.9  # Elantra Hybrid; pass the real size if it differs
-FILL_JUMP_PCT = 12.0  # a tank-level rise this large is a fill-up, not sloshing
+FILL_JUMP_PCT = 25.0  # the tank level rising this much from one drive's end to the next drive's start is a fill-up (as tank.py)
 MIN_BUCKET_MILES = 1.0
 
 
@@ -134,33 +135,43 @@ def drive_mode_comparison(records: list[dict], baseline: str = 'eco') -> dict:
   return out
 
 
+def drive_levels(records: list[dict]) -> tuple[float, float] | None:
+  """(level the drive started on, level it ended on), each the median of up to three stretch readings: one reading
+  swings 20 points on a hill."""
+  first = [r['level0'] for r in records if r.get('level0') is not None][:3]
+  last = [r['level1'] for r in records if r.get('level1') is not None][-3:]
+  if not first or not last:
+    return None
+  return statistics.median(first), statistics.median(last)
+
+
 def fill_ups(drives: list[tuple[float, list[dict]]], tank_gal: float = TANK_GAL) -> list[dict]:
-  """Tank-level rises between consecutive readings (within or across drives)."""
+  """Fill-ups: a drive starting FILL_JUMP_PCT or more above the level the drive before it ended on. Tanks are filled
+  with the car off, so only the step between two drives counts (until 2026-12-02 any 12-point rise between two
+  readings did: 31 "fill-ups" in three days from fuel sloshing on hills)."""
   events, last = [], None
   for t, records in drives:
-    for r in records:
-      for key in ('level0', 'level1'):
-        level = r.get(key)
-        if level is None:
-          continue
-        if last is not None and level - last[1] >= FILL_JUMP_PCT:
-          events.append({'t': t, 'from_pct': round(last[1], 1), 'to_pct': round(level, 1),
-                         'gallons_added': round((level - last[1]) / 100 * tank_gal, 2)})
-        last = (t, level)
+    levels = drive_levels(records)
+    if levels is None:
+      continue
+    if last is not None and levels[0] - last >= FILL_JUMP_PCT:
+      events.append({'t': t, 'from_pct': round(last, 1), 'to_pct': round(levels[0], 1),
+                     'gallons_added': round((levels[0] - last) / 100 * tank_gal, 2)})
+    last = levels[1]
   return events
 
 
 def tank_check(drives: list[tuple[float, list[dict]]], tank_gal: float = TANK_GAL) -> dict | None:
   """Since the last fill-up: fuel by tank-level drop versus the BlueDriver's measured fuel (not battery-adjusted)."""
-  readings, measured = [], 0.0
+  readings, measured, last = [], 0.0, None
   for _, records in drives:
-    for r in records:
-      for key in ('level0', 'level1'):
-        if r.get(key) is not None:
-          if readings and r[key] - readings[-1] >= FILL_JUMP_PCT:
-            readings, measured = [], 0.0  # a fill-up restarts the check
-          readings.append(r[key])
-      measured += r.get('obd_gal') or 0.0
+    levels = drive_levels(records)
+    if levels is not None:
+      if last is not None and levels[0] - last >= FILL_JUMP_PCT:
+        readings, measured = [], 0.0  # a fill-up restarts the check
+      readings += [levels[0], levels[1]]
+      last = levels[1]
+    measured += sum(r.get('obd_gal') or 0.0 for r in records)
   if len(readings) < 2 or readings[0] - readings[-1] < 5.0:
     return None
   by_level = (readings[0] - readings[-1]) / 100 * tank_gal

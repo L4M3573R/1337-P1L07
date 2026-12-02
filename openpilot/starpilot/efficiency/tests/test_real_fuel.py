@@ -229,3 +229,13 @@ def test_recorder_reads_the_engine_state_from_the_bluedriver(tmp_path):
   for down in (None, live | {'connected': False, 'rpm': 0.0}, live):  # no logger, link down, no rpm reading yet
     rec.observe_obd(down)
     assert rec.obd_engine is None
+
+
+def test_the_pump_scale_is_the_median_over_usable_receipts():
+  from openpilot.starpilot.efficiency.pc_summary import pump_scale
+  assert pump_scale([]) is None
+  assert pump_scale([{'pump_gal': 8.757, 'bluedriver_gal': None}]) is None
+  got = pump_scale([{'pump_gal': 8.757, 'bluedriver_gal': 7.79}, {'pump_gal': 8.657, 'bluedriver_gal': 7.10},
+                    {'pump_gal': 9.0, 'bluedriver_gal': 3.0}])        # a receipt entered against the wrong tank: ignored
+  assert got['receipts'] == 2 and abs(got['scale'] - (8.757 / 7.79 + 8.657 / 7.10) / 2) < 1e-3
+  assert 0.14 < got['reads_low'] < 0.16      # 48.9 mpg by the BlueDriver is about 41.7 at the pump
