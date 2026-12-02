@@ -115,9 +115,9 @@ Each entry: what it does, where it lives, the commits, and what must survive a m
   blinker can only mean a turn: no lane that side (modeld passes `lane_clearly_absent` as `no_lane_side`) or a lane change
   toward it just finished on this blinker (`BlinkerTurn.restart_signal`). Never during a lane change; map answers older
   than 3 s are ignored; the 150 m signal limit applies. Logs `approach_reason`.
-- **Parking-lot EPS test switch** (2026-11-16): `hyundai/carcontroller.eps_test_max_angle`: `/data/starpilot/eps_test.json`
-  {"max_angle": deg} moves the >90 degree cut-out (stock 85 deg after 89 frames) for that drive. Test only; remove the
-  file after the test. The test pattern itself is a script run over SSH with JoystickDebugMode, not in the repo.
+- **Parking-lot EPS test switch** (2026-11-16, removed 2026-12-02): `/data/starpilot/eps_test.json` could move the
+  >90 degree steering cut-out (stock 85 deg after 89 frames) for a drive. The test is done (the EPS faults under a
+  second past 90 degrees without the cut-out), so the daily build is stock again; the `eps-lab` branch keeps its own.
 - **No push-back in turns** (2026-11-17, replaces the turn yield of 11-16, which dropped the comma's torque for the
   rest of a turn): `starpilot/lateral/turn_yield.py` `no_push_back` / `driver_yield`, `controlsd._turn_no_push_back`,
   `controlsd._driver_yield`. Below 20 mph with one blinker and the wheel past 20 deg toward it, the comma never
