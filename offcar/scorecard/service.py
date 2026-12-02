@@ -155,17 +155,17 @@ def scorecard(docs: dict[str, dict], now=None) -> str:
             f'  -> {curve_verdict(c)}']
     b = brakes.summarize([x for d in group.values() for x in d.get('brakes', [])])
     out += [f"Hard braking by the comma ({b['hard_brakes']} times at 2 m/s2 or harder, the driver's foot off the brake)",
-            f"  behind a lead {b['behind_a_lead']}, to a stop {b['to_a_stop']}, into a curve {b['into_a_curve']}, "
-            f"unexplained {b['unexplained']} ({b['unexplained_over_45']} of them above 45 mph)", '']
-  odd = sorted(((started(d), route, x) for route, d in recent.items() for x in d.get('brakes', []) if x['unexplained']),
+            f"  behind a lead {b['behind_a_lead']}, to a stop {b['to_a_stop']}, into a curve {b['into_a_curve']}, for a turn "
+            f"{b['for_a_turn']}, a stop that let go {b['stop_let_go']}, unexplained {b['unexplained']} "
+            f"({b['unexplained_over_45']} of them above 45 mph)", '']
+  odd = sorted(((started(d), route, x) for route, d in recent.items() for x in d.get('brakes', []) if brakes.kind(x) == 'unexplained'),
                key=lambda v: v[0], reverse=True)[:10]
   if odd:
-    out.append('== unexplained hard braking, newest first (no lead, no curve, no stop after it) ==')
+    out.append('== unexplained hard braking, newest first (no lead, curve, turn or stop explains it) ==')
     for when, route, x in odd:
       day = time.strftime('%m-%d %H:%M', time.localtime(when)) if when else '(no clock)'
       out.append(f"{day}  {route}  at {x['mph']:.0f} mph, {x['decel']:.1f} m/s2"
-                 + (', Experimental mode' if x['experimental'] else '') + (', Force Stop active' if x['force_stop'] else '')
-                 + (', blinker on' if x['blinker'] else ''))
+                 + (', Experimental mode' if x['experimental'] else '') + (', blinker on' if x['blinker'] else ''))
     out.append('')
   out.append('== newest drives ==')
   for route in sorted(docs, key=lambda r: started(docs[r]), reverse=True)[:12]:

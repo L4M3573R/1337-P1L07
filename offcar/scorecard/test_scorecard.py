@@ -188,5 +188,10 @@ def test_the_drivers_own_braking_and_gentle_braking_do_not_count():
 
 def test_the_summary_sorts_them():
   rows = braked(braking(100.0)) + braked(braking(200.0, lead=(30.0, -2.0))) + braked(braking(300.0, v0=15.0, then_stop=True))
-  assert brakes.summarize(rows) == {'hard_brakes': 3, 'behind_a_lead': 1, 'to_a_stop': 1, 'into_a_curve': 0,
-                                    'unexplained': 1, 'unexplained_over_45': 1}
+  turn = {**rows[0], 'mph': 22.0, 'blinker': True}                 # slowing for a turn
+  green = {**rows[0], 'mph': 35.0, 'force_stop': True}             # a Force Stop that let go: the light turned green
+  lane = {**rows[0], 'mph': 70.0, 'blinker': True}                 # 2026-11-25: a blinker at speed explains nothing
+  assert [brakes.kind(r) for r in (turn, green, lane)] == ['for_a_turn', 'stop_let_go', 'unexplained']
+  assert brakes.summarize(rows + [turn, green, lane]) == {
+    'hard_brakes': 6, 'behind_a_lead': 1, 'to_a_stop': 1, 'into_a_curve': 0, 'for_a_turn': 1, 'stop_let_go': 1,
+    'unexplained': 2, 'unexplained_over_45': 2}

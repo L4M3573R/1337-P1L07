@@ -3,9 +3,10 @@
 One record for every time the comma itself (the driver's foot off the brake) braked at HARD_MPS2 or harder for
 HARD_S, with what was going on: its speed, whether a lead was close or closing, whether the car was in a curve,
 whether Experimental mode or a Force Stop was active, the blinker, and whether the car came to a stop within
-STOP_WITHIN_S. "Unexplained" is braking with no lead, no curve and no stop after it: at a red light the car stops,
-behind a car there is a lead, into a bend there is a curve. What is left is what a phantom stop looks like
-(2026-11-25: hard braking at 75 mph in a lane change for a light that was not there).
+STOP_WITHIN_S. kind() sorts them: behind a car there is a lead, at a red light the car stops, into a bend there is
+a curve, under TURN_MAX_MPH with the blinker on it is slowing for a turn, and a Force Stop that let go again was a
+light turning green. What is left ("unexplained") is what a phantom stop looks like (2026-11-25: hard braking at
+75 mph in a lane change for a light that was not there).
 """
 import json
 
@@ -16,6 +17,7 @@ STOPPED_MPS = 2.0
 LEAD_NEAR_S = 3.0        # a lead within this many seconds of travel...
 LEAD_CLOSING_MPS = -1.0  # ...or one being closed on this fast explains braking
 CURVE_MPS2 = 1.5         # lateral acceleration: braking into a bend
+TURN_MAX_MPH = 30.0      # under this with the blinker on: slowing for a turn
 
 
 class Brakes:
@@ -67,7 +69,7 @@ class Brakes:
 
   def _close(self, r: dict) -> None:
     r['stopped'] = r.pop('min_mps') < STOPPED_MPS
-    r['unexplained'] = not (r['lead'] or r['curve'] or r['stopped'])
+    r['unexplained'] = kind(r) == 'unexplained'
     self.done.append(r)
 
   def finish(self) -> list[dict]:
@@ -77,9 +79,25 @@ class Brakes:
     return self.done
 
 
+def kind(r: dict) -> str:
+  """What explains one hard braking, the first that applies; 'unexplained' when nothing does."""
+  if r['lead']:
+    return 'behind_a_lead'
+  if r['stopped']:
+    return 'to_a_stop'
+  if r['curve']:
+    return 'into_a_curve'
+  if r['blinker'] and r['mph'] < TURN_MAX_MPH:
+    return 'for_a_turn'
+  if r['force_stop']:
+    return 'stop_let_go'
+  return 'unexplained'
+
+
 def summarize(rows: list[dict]) -> dict:
-  return {'hard_brakes': len(rows), 'behind_a_lead': sum(r['lead'] for r in rows),
-          'to_a_stop': sum(r['stopped'] and not r['lead'] for r in rows),
-          'into_a_curve': sum(r['curve'] and not r['lead'] and not r['stopped'] for r in rows),
-          'unexplained': sum(r['unexplained'] for r in rows),
-          'unexplained_over_45': sum(r['unexplained'] and r['mph'] >= 45 for r in rows)}
+  out = {'hard_brakes': len(rows), 'behind_a_lead': 0, 'to_a_stop': 0, 'into_a_curve': 0, 'for_a_turn': 0,
+         'stop_let_go': 0, 'unexplained': 0}
+  for r in rows:
+    out[kind(r)] += 1
+  out['unexplained_over_45'] = sum(kind(r) == 'unexplained' and r['mph'] >= 45 for r in rows)
+  return out
