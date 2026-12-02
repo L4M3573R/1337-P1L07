@@ -69,11 +69,13 @@ def path_offset(track, model) -> float:
 class _HeldLead:
   track_id: int = -1
   frames_without_camera: int = 0
+  d_rel: float | None = None   # where the held track was last frame: a slot that jumps holds another object now
 
 
 class TandemLeadPolicy:
   def __init__(self, turn_status: Callable[[], dict | None] = _turn_status) -> None:
     self.in_path_frames: dict[int, int] = {}
+    self.last_d_rel: dict[int, float] = {}
     self.held = _HeldLead()
     self.turn_status = turn_status
     # Decision log for remote review: "camera", "hold", "pickup", "veto_off_path", "veto_past_turn" or "none".
@@ -87,8 +89,15 @@ class TandemLeadPolicy:
     for track_id in list(self.in_path_frames):
       if track_id not in tracks:
         del self.in_path_frames[track_id]
+        self.last_d_rel.pop(track_id, None)
     for track_id, track in tracks.items():
-      if path_offset(track, model) < PATH_HALF_WIDTH:
+      # The radar reuses a slot's id when the slot moves to another object with no empty frame between (review
+      # 2026-11-17, finding 22): a jump no car can make in one frame means the frames counted so far were for
+      # something else, so the new object earns its own.
+      last = self.last_d_rel.get(track_id)
+      jumped = last is not None and abs(track.dRel - last) >= PICKUP_KEEP_JUMP_M
+      self.last_d_rel[track_id] = float(track.dRel)
+      if path_offset(track, model) < PATH_HALF_WIDTH and not jumped:
         self.in_path_frames[track_id] = self.in_path_frames.get(track_id, 0) + 1
       else:
         self.in_path_frames[track_id] = 0
@@ -132,9 +141,13 @@ class TandemLeadPolicy:
     self.last_action, self.last_pickup_id, self.last_lead_prob = 'none', -1, float(lead_prob)
     if camera_confirmed:
       self.last_action = 'camera'
-      self.held = _HeldLead(int(base['radarTrackId']), 0)
+      self.held = _HeldLead(int(base['radarTrackId']), 0, float(base['dRel']))
     else:
       held = tracks.get(self.held.track_id)
+      if held is not None and self.held.d_rel is not None and abs(held.dRel - self.held.d_rel) >= PICKUP_KEEP_JUMP_M:
+        held = None   # the held slot jumped: it is another object now, not the car the camera confirmed
+      elif held is not None:
+        self.held.d_rel = float(held.dRel)
       self.held.frames_without_camera += 1
       # Hold through a camera dropout, or keep radar measuring the car the camera still reports
       # (vision-only because radard found no match). A confident camera lead on a different car

@@ -226,3 +226,26 @@ def test_a_stopped_object_taking_the_picked_up_slot_is_not_followed():
 def test_a_car_that_was_never_picked_up_still_needs_speed():
   policy, car = rf.TandemLeadPolicy(), track(3, 40.0, v_lead=2.0)
   assert not run(policy, rf.PICKUP_MIN_FRAMES * 3, NO_LEAD, {3: car})['present']
+
+
+def test_a_held_slot_that_jumps_to_another_object_is_not_held():
+  # finding 22 (2026-11-17 review): the radar keeps a slot's id when it moves to another object without an empty frame
+  policy = rf.TandemLeadPolicy()
+  car = track(7, 40.0, v_lead=0.0)
+  policy.lead_one(camera_lead(car), {7: car}, STRAIGHT, 0.9)          # the camera confirms the stopped car
+  assert run(policy, 2, NO_LEAD, {7: car})['dRel'] == 40.0            # camera dropout: held
+  sign = track(7, 95.0, v_lead=0.0)                                   # the same slot, now an overhead sign 55 m further
+  assert run(policy, 1, NO_LEAD, {7: sign}) == NO_LEAD
+  assert policy.last_action == 'none'
+
+
+def test_a_slot_that_jumps_has_to_earn_its_frames_in_the_path_again():
+  policy = rf.TandemLeadPolicy()
+  near = track(3, 30.0)
+  run(policy, rf.PICKUP_MIN_FRAMES + 1, NO_LEAD, {3: near})
+  assert policy.in_path_frames[3] >= rf.PICKUP_MIN_FRAMES
+  far = track(3, 70.0)
+  run(policy, 1, NO_LEAD, {3: far})
+  assert policy.in_path_frames[3] == 0
+  run(policy, 2, NO_LEAD, {3: far})
+  assert policy.in_path_frames[3] == 2                                # steady again: it counts up from there
