@@ -16,6 +16,7 @@ import traceback
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+import brakes
 import curves
 import turns
 from logs import events
@@ -24,7 +25,7 @@ from review import Review
 DATA = Path(os.environ.get('SCORECARD_DATA', '/data'))
 RLOGS = Path(os.environ.get('SCORECARD_RLOGS', '/comma'))
 DRIVES, CARD = DATA / 'drives', DATA / 'scorecard.txt'
-VERSION = 1                   # bump to read every drive again
+VERSION = 2                   # bump to read every drive again (2: hard braking by the comma)
 SETTLE_S = 3 * 3600           # a drive is read once no segment of it has arrived for this long
 WORKERS = max(1, min(4, (os.cpu_count() or 2) // 3))
 # The bars. Each is what the system must show on your own drives before switching it on is worth proposing.
@@ -70,7 +71,7 @@ def read_drive(args) -> tuple[str, dict | None]:
     os.nice(15)
   except OSError:
     pass
-  rv, tn, cv = Review(), turns.Turns(), curves.Curves()
+  rv, tn, cv, bk = Review(), turns.Turns(), curves.Curves(), brakes.Brakes()
   bad = 0
   for _, p in paths:
     try:
@@ -78,13 +79,14 @@ def read_drive(args) -> tuple[str, dict | None]:
         rv.add(e)
         tn.add(e)
         cv.add(e)
+        bk.add(e)
     except Exception as ex:  # noqa: BLE001 - one unreadable segment must not lose the drive
       bad += 1
       print('segment not read', p.parent.name, type(ex).__name__, ex, flush=True)
   if bad == len(paths):
     return route, None
   doc = {'version': VERSION, 'segments': len(paths), 'unread_segments': bad, 'summary': rv.summary(),
-         'turns': tn.finish(), 'curves': cv.finish()}
+         'turns': tn.finish(), 'curves': cv.finish(), 'brakes': bk.finish()}
   save(DRIVES / f'{route}.txt', '\n'.join(rv.lines()) + '\n')
   save(DRIVES / f'{route}.json', json.dumps(doc))
   return route, doc
@@ -150,7 +152,21 @@ def scorecard(docs: dict[str, dict], now=None) -> str:
             f"  the driver slowed by hand: it would have slowed for {share(c['manual_slowed'], c['manual'])}",
             f"  fine as driven: it would have slowed for {share(c['fine_slowed'], c['fine'])}",
             f"  bar: {CURVE_MIN}+ curves that needed slowing, {100 * CURVE_CATCH:.0f} % caught, at most {100 * CURVE_FALSE:.0f} % slowed for nothing",
-            f'  -> {curve_verdict(c)}', '']
+            f'  -> {curve_verdict(c)}']
+    b = brakes.summarize([x for d in group.values() for x in d.get('brakes', [])])
+    out += [f"Hard braking by the comma ({b['hard_brakes']} times at 2 m/s2 or harder, the driver's foot off the brake)",
+            f"  behind a lead {b['behind_a_lead']}, to a stop {b['to_a_stop']}, into a curve {b['into_a_curve']}, "
+            f"unexplained {b['unexplained']} ({b['unexplained_over_45']} of them above 45 mph)", '']
+  odd = sorted(((started(d), route, x) for route, d in recent.items() for x in d.get('brakes', []) if x['unexplained']),
+               key=lambda v: v[0], reverse=True)[:10]
+  if odd:
+    out.append('== unexplained hard braking, newest first (no lead, no curve, no stop after it) ==')
+    for when, route, x in odd:
+      day = time.strftime('%m-%d %H:%M', time.localtime(when)) if when else '(no clock)'
+      out.append(f"{day}  {route}  at {x['mph']:.0f} mph, {x['decel']:.1f} m/s2"
+                 + (', Experimental mode' if x['experimental'] else '') + (', Force Stop active' if x['force_stop'] else '')
+                 + (', blinker on' if x['blinker'] else ''))
+    out.append('')
   out.append('== newest drives ==')
   for route in sorted(docs, key=lambda r: started(docs[r]), reverse=True)[:12]:
     s = docs[route]['summary']

@@ -8,6 +8,7 @@ from types import SimpleNamespace as NS
 
 sys.modules.setdefault('logs', types.SimpleNamespace(events=None, feature_event=None))   # no capnp needed here
 os.environ.setdefault('SCORECARD_DATA', '/tmp/scorecard-test-unused')
+import brakes
 import curves
 import service
 import turns
@@ -18,9 +19,9 @@ def ev(which, t_s, **fields):
   return NS(which=lambda: which, logMonoTime=int(t_s * 1e9), **{which: NS(**fields)} if which != 'logMessage' else {'logMessage': fields['text']})
 
 
-def car(t, v=10.0, left=False, right=False, angle=0.0, yaw=0.0, pressed=False, brake=False, gas=False):
+def car(t, v=10.0, left=False, right=False, angle=0.0, yaw=0.0, pressed=False, brake=False, gas=False, accel=0.0):
   return ev('carState', t, vEgo=v, brakePressed=brake, gasPressed=gas, steerFaultTemporary=False, steerFaultPermanent=False,
-            leftBlinker=left, rightBlinker=right, steeringAngleDeg=angle, yawRate=yaw, steeringPressed=pressed)
+            leftBlinker=left, rightBlinker=right, steeringAngleDeg=angle, yawRate=yaw, steeringPressed=pressed, aEgo=accel)
 
 
 def intent(t, **msg):
@@ -141,3 +142,51 @@ def test_the_scorecard_adds_drives_up(tmp_path):
   assert 'drives read: 2 (1 in the last 30 days)' in text
   assert 'collecting: 1 of 30 turns' in text and 'collecting: 2 of 30 turns' in text
   assert 'the map plan slowed for 1 of 1 (100 %)' in text and 'the driver slowed by hand' in text
+
+
+def braking(start, v0=30.0, decel=-2.5, seconds=2.0, then_stop=False, lead=None, yaw=0.0, brake=False, long_active=True):
+  out = [ev('carControl', start, longActive=long_active)]
+  if lead is not None:
+    out.append(ev('radarState', start, leadOne=NS(present=True, dRel=lead[0], vRel=lead[1])))
+  else:
+    out.append(ev('radarState', start, leadOne=NS(present=False, dRel=0.0, vRel=0.0)))
+  v = v0
+  for i in range(int((seconds + 22) * 20)):
+    t = start + i * 0.05
+    a = decel if i * 0.05 < seconds else (-2.5 if then_stop and v > 0.5 else 0.0)
+    v = max(v + a * 0.05, 0.0)
+    out.append(car(t, v=v, accel=a, yaw=yaw, brake=brake))
+  return out
+
+
+def braked(events):
+  b = brakes.Brakes()
+  for e in events:
+    b.add(e)
+  return b.finish()
+
+
+def test_braking_with_nothing_to_explain_it_is_listed():
+  got = braked(braking(100.0))
+  assert len(got) == 1 and got[0]['unexplained'] and 64 < got[0]['mph'] < 68 and not got[0]['stopped']
+
+
+def test_a_lead_a_stop_or_a_curve_explains_braking():
+  assert braked(braking(100.0, lead=(40.0, -3.0)))[0]['unexplained'] is False       # closing on a car
+  assert braked(braking(100.0, v0=15.0, then_stop=True))[0]['stopped'] is True        # a red light: the car stops
+  assert braked(braking(100.0, yaw=0.08))[0]['curve'] is True                         # 2.4 m/s2 sideways: a bend
+  far = braked(braking(100.0, lead=(140.0, 0.5)))[0]
+  assert far['lead'] is False and far['unexplained'] is True                          # a car far ahead pulling away explains nothing
+
+
+def test_the_drivers_own_braking_and_gentle_braking_do_not_count():
+  assert braked(braking(100.0, brake=True)) == []
+  assert braked(braking(100.0, long_active=False)) == []
+  assert braked(braking(100.0, decel=-1.2)) == []
+  assert braked(braking(100.0, seconds=0.3)) == []                                    # a blip
+
+
+def test_the_summary_sorts_them():
+  rows = braked(braking(100.0)) + braked(braking(200.0, lead=(30.0, -2.0))) + braked(braking(300.0, v0=15.0, then_stop=True))
+  assert brakes.summarize(rows) == {'hard_brakes': 3, 'behind_a_lead': 1, 'to_a_stop': 1, 'into_a_curve': 0,
+                                    'unexplained': 1, 'unexplained_over_45': 1}
