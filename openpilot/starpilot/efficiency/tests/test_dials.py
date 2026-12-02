@@ -646,3 +646,139 @@ def test_a_road_class_from_one_drive_does_not_hand_the_probe_free_wins():
 def test_an_undecided_pair_is_never_marked_lost():
   from openpilot.starpilot.efficiency import experiment_learn as L
   assert L.UNDECIDED >= L.LOST_BELOW
+
+
+# ---- 2026-12-02: softer acceleration costs time too; a step can stride out again; each season keeps its own dials ----
+def _run_center(turn, key, center, frame, n=200):
+  """n frames (0.05 s apart) of one situation driving the given center; the level-cruising turn picks which."""
+  category = key.split('|')[0]
+  exp = DialExperimenter(rng=random.Random(1), state={key: dl.Situation(center, {d.key: d.step for d in dl.DIALS[category]})})
+  exp.rng.random = lambda: 0.0   # the center
+  exp.cruise_turn = turn
+  plan = None
+  for i in range(n):
+    plan = exp.sample(frame(i * 0.05))
+  assert plan.tag == f'{key}|{dl.encode(category, center)}'
+  return exp, plan
+
+
+def test_the_time_of_a_capped_acceleration():
+  # 40 % of the acceleration taken away while a sixth under the speed it is heading for: 1/15 s per second
+  assert dl.capped_accel_time_s(0.48, 0.8, 25.0, 30.0, 1.0) == pytest.approx(0.4 * 5.0 / 30.0)
+  assert dl.capped_accel_time_s(0.8, 0.8, 25.0, 30.0, 1.0) == 0.0    # no cap under normal: nothing
+  assert dl.capped_accel_time_s(0.48, 0.8, 30.0, 30.0, 1.0) == 0.0   # at its speed already: nothing to delay
+  assert dl.capped_accel_time_s(-0.3, 0.8, 0.0, 30.0, 1.0) == pytest.approx(1.0)   # never more than the whole second
+
+
+def test_softer_acceleration_behind_a_car_is_charged_to_the_time_budget():
+  # 5 m/s under the car ahead (30 m/s), speeding up at 60 % of normal for 10 s: it was charged nothing
+  behind = lambda t: _follow(t, v=25.0, lead_v=30.0, gap_s=1.8)   # noqa: E731
+  exp, plan = _run_center(0, 'follow|all', {'a': 0.6, 'g': 0.0}, behind)
+  assert plan.accel_max == pytest.approx(0.6 * normal_accel(25.0))
+  assert exp.spent_s == pytest.approx(199 * 0.05 * 0.4 * 5.0 / 30.0)   # toward the car ahead's speed, not the set speed
+  normal, _ = _run_center(0, 'follow|all', {'a': 1.0, 'g': 0.0}, behind)
+  assert normal.spent_s == 0.0
+
+
+def test_softer_acceleration_to_stay_electric_and_a_gentler_climb_back_are_charged_too():
+  ev, plan = _run_center(3, 'ev|ev', {'a': 0.5}, lambda t: Frame(t, 14.0, 16.0, True, soc=60.0, grade=0.0))
+  assert plan.accel_max == pytest.approx(0.5 * normal_accel(14.0))
+  assert ev.spent_s == pytest.approx(199 * 0.05 * 0.5 * 2.0 / 16.0)
+  # hold with no dip allowed, climbing back at half strength from 1 m/s under
+  hold, plan = _run_center(2, 'hold|all', {'d': 0.0, 'k': 0.5}, lambda t: Frame(t, 26.0, 27.0, True, grade=0.0))
+  assert plan.accel_max == pytest.approx(0.5 * normal_accel(26.0))
+  assert hold.spent_s == pytest.approx(199 * 0.05 * 0.5 * 1.0 / 27.0)
+  # with a dip allowed the dip's own charge stands (about half the allowance under), the climb is not charged on top
+  dip, _ = _run_center(2, 'hold|all', {'d': 1.0, 'k': 0.5}, lambda t: Frame(t, 26.0, 27.0, True, grade=0.0))
+  assert dip.spent_s == pytest.approx(199 * dl.ongoing_time_s('hold', {'d': 1.0, 'k': 0.5}, 27.0, 0.05))
+
+
+def test_the_gap_float_is_not_charged_twice():
+  spent = {}
+  for a in (1.0, 0.6):
+    exp = DialExperimenter(rng=random.Random(7), state={'follow|all': dl.Situation({'a': a, 'g': 0.5}, {'a': 0.2, 'g': 0.5})})
+    exp.rng.random = lambda: 0.0
+    for i in range(100):   # settled 1.8 s behind a car at the same speed: nothing to charge
+      exp.sample(_follow(i * 0.05))
+    assert exp.spent_s == 0.0
+    for i in range(40):    # the car ahead is 1 m/s faster and the float holds the speed: the gap's growth is the charge
+      plan = exp.sample(_follow(5.05 + i * 0.05, lead_v=31.0, gap_s=2.2))
+    assert plan.accel_max == 0.0
+    spent[a] = exp.spent_s
+  assert spent[0.6] == pytest.approx(spent[1.0]) and spent[1.0] == pytest.approx(0.4, abs=0.02)
+
+
+def _cruise_move(sit, drives=5):
+  """The judge on driving where a quarter mph further under clearly saves fuel."""
+  center = dl.encode('cruise', sit.center)
+  probe = dl.encode('cruise', {'u': sit.center['u'] + sit.step['u']})
+  data = _data(random.Random(10), center, {probe: (0.036, 55.6)}, drives=drives)
+  state, report = el.judge_dials(data, {'cruise|60+': sit}, {}, situation_miles_per_hour={'cruise|60+': 40.0})
+  assert 'moved to' in report['cruise|60+']['status']
+  return state['cruise|60+']
+
+
+def test_a_second_move_the_same_way_doubles_the_step():
+  first = _cruise_move(dl.Situation({'u': 0.5}, {'u': 0.25}))
+  assert first.center == {'u': 0.75} and first.step == {'u': 0.25} and first.last == {'u': 1}   # one move: remembered
+  again = _cruise_move(dl.Situation({'u': 0.5}, {'u': 0.25}, last={'u': 1}))
+  assert again.center == {'u': 0.75} and again.step == {'u': 0.5}       # the same way again: it strides out
+  other = _cruise_move(dl.Situation({'u': 0.5}, {'u': 0.25}, last={'u': -1}))
+  assert other.step == {'u': 0.25} and other.last == {'u': 1}           # it had been coming back: no stride
+  top = _cruise_move(dl.Situation({'u': 0.0}, {'u': 1.0}, last={'u': 1}))
+  assert top.center == {'u': 1.0} and top.step == {'u': 1.0}            # never past the dial's first step
+
+
+def test_a_halved_step_forgets_the_run_and_the_direction_survives_the_file(tmp_path):
+  import json
+  # both sides lose: the step halves and the next move is the first of a new run
+  flat = _data(random.Random(11), 'u1.00', {'u2.00': (0.0405, 56.0), 'u0.00': (0.0402, 55.0)})
+  state, _ = el.judge_dials(flat, {'cruise|60+': dl.Situation({'u': 1.0}, {'u': 1.0}, last={'u': 1})}, {})
+  assert state['cruise|60+'].step == {'u': 0.5} and state['cruise|60+'].last == {}
+  path = tmp_path / 'experiments.json'
+  path.write_text(json.dumps({'dials': dl.state_doc({'cruise|60+': dl.Situation({'u': 0.5}, {'u': 0.25}, last={'u': -1})})}))
+  assert dl.load_state(path)['cruise|60+'].last == {'u': -1}
+  path.write_text(json.dumps({'dials': dl.state_doc({'cruise|60+': dl.Situation({'u': 0.5}, {'u': 0.25})})}))
+  assert dl.load_state(path)['cruise|60+'].last == {}   # and a file from before it was kept reads as no run
+
+
+def test_each_season_keeps_its_own_centers_and_steps(tmp_path):
+  import json
+  path = tmp_path / 'experiments.json'
+  warm = {'hold|all': dl.Situation({'d': 0.5, 'k': 0.75}, {'d': 0.25, 'k': 0.05}, 0.4, 3, {'d': 1})}
+  # a file from before the seasons were kept apart: its state is the current season's, whatever that is
+  path.write_text(json.dumps({'dials': dl.state_doc(warm)}))
+  state, seasons = dl.season_state(path, 'cold')
+  assert state['hold|all'].step == {'d': 0.25, 'k': 0.05} and seasons == {}
+  # the warm season's state in force, and the first cold drive arrives: the warm centers at the first steps
+  path.write_text(json.dumps({'dials': dl.state_doc(warm, 'warm', {})}))
+  cold, seasons = dl.season_state(path, 'cold')
+  assert cold['hold|all'].center == {'d': 0.5, 'k': 0.75} and cold['hold|all'].step == {'d': 1.0, 'k': 0.25}
+  assert cold['hold|all'].moves == 0 and cold['hold|all'].last == {}
+  assert seasons['warm']['hold|all'].step == {'d': 0.25, 'k': 0.05}
+  # the cold season moves on by itself; the experimenter reads the season in force, the warm state waits in the file
+  cold['hold|all'].center['d'] = 1.5
+  path.write_text(json.dumps({'dials': dl.state_doc(cold, 'cold', seasons)}))
+  assert dl.load_state(path)['hold|all'].center == {'d': 1.5, 'k': 0.75}
+  back, seasons = dl.season_state(path, 'warm')
+  assert back['hold|all'].center == {'d': 0.5, 'k': 0.75} and back['hold|all'].step == {'d': 0.25, 'k': 0.05}
+  assert back['hold|all'].moves == 3 and back['hold|all'].last == {'d': 1}
+  assert seasons['cold']['hold|all'].center['d'] == 1.5
+  again, _ = dl.season_state(path, 'cold')
+  assert again['hold|all'].center['d'] == 1.5 and again['hold|all'].step == {'d': 1.0, 'k': 0.25}
+
+
+def test_the_judge_starts_a_new_season_at_the_first_steps_and_keeps_the_old_one(tmp_path):
+  import json
+  (tmp_path / 'drives').mkdir()
+  drive = runs(random.Random(50), 8, 0.02, ambient=3.0)   # the newest drive is a cold one
+  (tmp_path / 'drives' / '20261201-100000-1.json').write_text(json.dumps({'version': 1, 'drive': '20261201-100000-1', 'stretches': drive}))
+  (tmp_path / 'experiment.json').write_text(json.dumps({'mode': 'on', 'engine': 'dials'}))
+  warm = {'hold|all': dl.Situation({'d': 0.5, 'k': 1.0}, {'d': 0.25, 'k': 0.05}, 0.2, 2)}
+  (tmp_path / 'experiments.json').write_text(json.dumps({'dials': dl.state_doc(warm, 'warm', {})}))
+  doc = el.update(tmp_path)
+  assert doc['season'] == 'cold' and doc['dials']['_season'] == 'cold'
+  assert doc['dials']['hold|all']['center'] == {'d': 0.5, 'k': 1.0}
+  assert doc['dials']['hold|all']['step'] == {'d': 1.0, 'k': 0.25}             # it carried the warm 0.25 and 0.05 before
+  assert doc['dials']['_seasons']['warm']['hold|all']['step'] == {'d': 0.25, 'k': 0.05}
+  assert dl.load_state(tmp_path / 'experiments.json')['hold|all'].step == {'d': 1.0, 'k': 0.25}   # what the experimenter drives

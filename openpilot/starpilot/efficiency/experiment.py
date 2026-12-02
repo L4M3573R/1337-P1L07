@@ -18,7 +18,6 @@ experiment_learn turns the tagged stretches into the winners file read here (loa
 from __future__ import annotations
 
 import json
-import os
 import math
 import random
 from dataclasses import dataclass, field
@@ -122,9 +121,11 @@ CATEGORIES: dict[str, tuple[str, ...]] = {
   'stop': ('normal', 'regen'),  # a stop ahead: the planner's own stop, or one steady regen-rate slowdown from first sight
   'approach': ('normal', 'lift'),  # closing on a slower car: hold speed and brake late, or lift off and coast early
 }
+# ('follow', 'smooth') and ('ev', 'gentle') joined on 2026-12-02: both cap the acceleration (they were already counted
+# as slower for the driver's veto) but were drawn with the time budget used up and charged nothing.
 COSTS_TIME = {('launch', 'gentle'), ('launch', 'moderate'), ('accelerate', 'gentle'), ('accelerate', 'moderate'),
               ('uphill', 'sag3'), ('pulse_glide', 'pg'), ('cruise', 'under2'), ('cruise', 'under4'), ('hold', 'flat'),
-              ('stop', 'regen'), ('approach', 'lift')}
+              ('stop', 'regen'), ('approach', 'lift'), ('follow', 'smooth'), ('ev', 'gentle')}
 UNDER_MPH = {'sag3': 3.0, 'under2': 2.0, 'under4': 4.0}
 
 
@@ -309,15 +310,17 @@ def load_vetoes(path: Path | None) -> dict[str, int]:
     return {}
 
 
-def save_vetoes(path: Path, vetoes: dict[str, int]) -> None:
+def save_vetoes(path: Path, vetoes: dict[str, int], background: bool = False) -> None:
+  """Synced before the rename: a power cut must not leave an empty veto file. background: from plannerd's 20 Hz
+  loop (experiment_host), where that sync must not make the planner wait (tens of milliseconds on the comma's
+  storage): the text is made here and written by starpilot/background_io's thread."""
+  text = json.dumps({'version': 1, 'epoch': VETO_EPOCH, 'vetoes': vetoes}, indent=1)
+  from openpilot.starpilot.background_io import save_later, write_synced
+  if background:
+    save_later(path, text)
+    return
   try:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix('.tmp')
-    with open(tmp, 'w') as f:   # synced before the rename: a power cut must not leave an empty veto file
-      f.write(json.dumps({'version': 1, 'epoch': VETO_EPOCH, 'vetoes': vetoes}, indent=1))
-      f.flush()
-      os.fsync(f.fileno())
-    tmp.replace(path)
+    write_synced(path, text)
   except OSError:
     pass
 
@@ -416,6 +419,14 @@ class Experimenter:
     """The speed the car is actually being asked for: the set speed less what an experiment is still taking off it
     (a gap an experiment made itself is ramped away, never treated as a speed-up to experiment on)."""
     return f.v_set + min(self.offset_mps, 0.0)
+
+  @staticmethod
+  def _heading_for(f: Frame) -> float:
+    """The speed the car is heading for: the set speed, or the speed of a slower car ahead while it is close enough
+    to be followed (what a capped acceleration delays reaching, dials.capped_accel_time_s)."""
+    if f.lead_v is not None and math.isfinite(f.lead_v) and f.lead_gap_s < FOLLOW_EXIT_GAP_S:
+      return min(f.v_set, max(f.lead_v, 0.0))
+    return f.v_set
 
   def _ev_ok(self, f: Frame, margin: float = 0.0) -> bool:
     return (5.0 < f.v_ego < EV_MAX_MPS + margin and f.soc is not None and f.soc >= EV_MIN_SOC and
@@ -592,10 +603,11 @@ class Experimenter:
         target_offset = DOWNHILL_CARRY_MPH * MPH
       elif ep.category in ('launch', 'accelerate') and v in ACCEL_VARIANTS:
         accel_max = ACCEL_VARIANTS[v] * normal_accel(f.v_ego)
-      elif ep.category == 'follow' and v == 'smooth':
-        accel_max = FOLLOW_SMOOTH_ACCEL
-      elif ep.category == 'ev' and v == 'gentle':
-        accel_max = EV_GENTLE_ACCEL
+      elif (ep.category, v) in (('follow', 'smooth'), ('ev', 'gentle')):
+        accel_max = FOLLOW_SMOOTH_ACCEL if ep.category == 'follow' else EV_GENTLE_ACCEL
+        if f.long_active:   # 2026-12-02: a softer acceleration is time too (it was charged none)
+          from openpilot.starpilot.efficiency.dials import capped_accel_time_s
+          self.spent_s += capped_accel_time_s(accel_max, normal_accel(f.v_ego), f.v_ego, self._heading_for(f), dt)
       elif ep.category == 'approach' and v == 'lift' and self._closing_s(f) < APPROACH_LIFT_S:
         accel_max = coast_accel(f.v_ego, f.grade)
         self.spent_s += dt * self._lift_cost(f)
@@ -797,7 +809,7 @@ class DialExperimenter(Experimenter):
     # the veto is a bound: the center moves toward normal until it is faster than what was just refused
     center = step_back(ep.category, sit.center, sit.step, vetoed_values(ep.category, ep.context, self.vetoes, VETO_LIMIT))
     if center != sit.center:
-      self.state[key] = Situation(center, dict(sit.step), sit.cost_min_per_100mi, sit.moves)
+      self.state[key] = Situation(center, dict(sit.step), sit.cost_min_per_100mi, sit.moves, dict(sit.last))
 
   def _started(self, ep: Episode, f: Frame) -> None:
     from openpilot.starpilot.efficiency.dials import decode, episode_time_s
@@ -813,7 +825,7 @@ class DialExperimenter(Experimenter):
     self.spent_s += episode_time_s(ep.category, values, v_ego=f.v_ego, v_target=target, normal_at=normal_accel)
 
   def _plan(self, f: Frame, ep: Episode | None, dt: float) -> Plan:
-    from openpilot.starpilot.efficiency.dials import Effect, decode, effect, ongoing_time_s
+    from openpilot.starpilot.efficiency.dials import Effect, capped_accel_time_s, decode, effect, ongoing_time_s
     values = decode(ep.category, ep.variant) if ep is not None else None
     if values is not None and ep.category == 'cruise' and values['u'] < 0 and f.v_set < self.ep_set_mps - 0.5 * MPH:
       # the driver turned the set speed down while it ran over it: too fast here, never offered again (a bound, as
@@ -836,6 +848,13 @@ class DialExperimenter(Experimenter):
                    closing_s=self._closing_s(f), coast=coast_accel(f.v_ego, f.grade))
       if ep.category == 'approach' and eff.accel_max is not None and f.long_active:
         self.spent_s += dt * self._lift_cost(f)
+      # 2026-12-02: a softer acceleration behind a car (follow a) or to stay electric (ev a), and a gentler climb back
+      # to the target with no dip allowed (hold k with d 0), were charged no time. Not while the gap float holds the
+      # speed (its gap growth is charged by _follow_float) and not for a hold with a dip (ongoing_time_s charges that).
+      softer = ep.category in ('follow', 'ev') or (ep.category == 'hold' and values['d'] <= 0)
+      if softer and eff.accel_max is not None and float_cap is None and f.long_active:
+        self.spent_s += capped_accel_time_s(eff.accel_max, normal_accel(f.v_ego), f.v_ego,
+                                            min(self._heading_for(f), own_target), dt)
     step = RAMP_MPS2 * dt
     self.offset_mps = min(max(eff.target_offset_mps, self.offset_mps - step), self.offset_mps + step)
     if f.gas or f.brake or not f.long_active:

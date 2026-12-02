@@ -108,3 +108,68 @@ def test_time_in_park_counts_for_nobody():
   total, _ = summarize(ledger.finish())
   assert total.distance == pytest.approx(10.0 * 20.0, rel=0.02)
   assert total.obd_fuel_gal == pytest.approx(0.0001 * 22.0, rel=0.1)   # only the time out of Park
+
+
+# ---- 2026-12-02: the pitch signal's zero comes off before the grade class and the wheel energy ----
+PITCH_ZERO = 0.0162   # the sensor reads about +0.93 deg on level ground
+
+
+def cruise_on(true_grade, zero, seconds=30.0, speed=20.0):
+  """Steady driving on a road of the given true grade, as the sensor reports it, in a ledger told the given zero."""
+  ledger, t = Ledger(pitch_zero=zero), 0.0
+  for _ in range(int(round(seconds / DT))):
+    ledger.add(Sample(t=t, speed=speed, accel=0.0, pitch=PITCH_ZERO + math.atan(true_grade), mass=MASS))
+    t += DT
+  return ledger.finish()
+
+
+def test_the_grade_class_is_taken_from_the_zeroed_pitch():
+  # 1 % of rise read 2.6 % raw ("uphill"), and a 3 % descent read 1.4 % down ("flat")
+  assert {s.context()[1] for s in cruise_on(0.01, 0.0)} == {'uphill'}
+  assert {s.context()[1] for s in cruise_on(0.01, PITCH_ZERO)} == {'flat'}
+  assert {s.context()[1] for s in cruise_on(-0.03, 0.0)} == {'flat'}
+  assert {s.context()[1] for s in cruise_on(-0.03, PITCH_ZERO)} == {'downhill'}
+  assert {s.context()[1] for s in cruise_on(0.03, PITCH_ZERO)} == {'uphill'}
+
+
+def test_the_wheel_energy_is_worked_out_on_the_true_slope_and_the_record_says_with_which_zero():
+  level = cruise_on(0.0, PITCH_ZERO)
+  distance = sum(s.distance for s in level)
+  assert sum(s.propulsion for s in level) == pytest.approx(MASS * resist_accel(20.0) * distance, rel=0.02)   # level road: no climb
+  raw = cruise_on(0.0, 0.0)
+  climb = MASS * 9.81 * math.sin(PITCH_ZERO) * distance   # the push a hill that is not there would have needed
+  assert sum(s.propulsion for s in raw) == pytest.approx(sum(s.propulsion for s in level) + climb, rel=0.02)
+  record = level[0].record()
+  assert record['pitch'] == pytest.approx(PITCH_ZERO, abs=1e-4) and record['pz'] == pytest.approx(PITCH_ZERO)   # raw pitch kept
+  assert 'pz' not in raw[0].record()   # no zero taken off: as every drive recorded before
+
+
+# ---- 2026-12-02: a stretch the BlueDriver's fuel count did not cover is not measured ----
+def fuel_drive(uncovered, seconds=50.0, speed=20.0):
+  """A drive with BlueDriver fuel; uncovered(t): the running total of seconds its fuel count did not cover."""
+  ledger, t = Ledger(), 0.0
+  for _ in range(int(round(seconds / DT))):
+    ledger.add(Sample(t=t, speed=speed, accel=0.0, pitch=0.0, mass=MASS, obd_fuel_gal=0.0005 * math.floor(t),
+                      obd_gap_s=uncovered(math.floor(t))))
+    t += DT
+  return ledger.finish()
+
+
+def test_a_stretch_with_a_pause_in_the_fuel_count_is_not_measured():
+  # 12.5 s stretches; the count missed 3 s around t = 15..18 (inside the second stretch)
+  stretches = fuel_drive(lambda t: min(max(t - 15.0, 0.0), 3.0))
+  assert len(stretches) == 4
+  assert [s.obd_fuel_gal is None for s in stretches] == [False, True, False, False]
+  assert stretches[1].fuel_uncovered_s == pytest.approx(3.0) and stretches[1].record()['obd_gal'] is None
+  total, _ = summarize(stretches)
+  assert total.obd_distance == pytest.approx(sum(s.distance for i, s in enumerate(stretches) if i != 1))
+
+
+def test_the_reading_rhythm_alone_is_not_a_pause_and_an_older_logger_changes_nothing():
+  wobble = fuel_drive(lambda t: 0.4 * (int(t) % 2))            # the count trails the clock by up to 0.4 s, back and forth
+  assert all(s.obd_fuel_gal is not None for s in wobble)
+  unknown = fuel_drive(lambda t: None)                          # a logger that does not say what it covered
+  assert all(s.obd_fuel_gal is not None for s in unknown)
+  # a 2.4 s pause split between two stretches (1 s of it before the boundary at 12.5 s): the one with most of it goes
+  split = fuel_drive(lambda t: min(max(t - 11.0, 0.0), 2.4))
+  assert [s.obd_fuel_gal is None for s in split] == [False, True, False, False]

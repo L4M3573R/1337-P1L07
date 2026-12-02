@@ -246,3 +246,46 @@ def test_the_pump_scale_is_the_total_over_the_receipts_with_its_uncertainty():
   assert one['plus_minus'] > got['plus_minus']   # more receipts, less doubt
   apart = pump_scale([t1, {**t2, 'since': 'q'}])
   assert abs(apart['plus_minus'] - 2 * 0.5 / 17.414) < 1e-3   # two separate tanks: nothing cancels
+
+
+# ---- 2026-12-02: the BlueDriver says how many seconds its fuel count covered (fuel_s); the recorder now reads it ----
+def live(t, fuel_s, grams, session='a'):
+  return {'connected': True, 'drive': session, 't': t, 'fuel_g': grams, 'fuel_s': fuel_s}
+
+
+def test_the_recorder_counts_the_seconds_the_fuel_count_did_not_cover(tmp_path):
+  rec = Recorder(1450.0, 'drive', tmp_path)
+  rec.observe_obd(live(100.0, 50.0, 10.0))
+  assert rec.obd_gap_s == 0.0
+  rec.observe_obd(live(101.3, 51.3, 10.5))
+  rec.observe_obd(live(102.6, 52.5, 11.0))            # the reading came 0.1 s earlier in its cycle: rhythm, not a pause
+  assert rec.obd_gap_s == pytest.approx(0.1)
+  rec.observe_obd(live(102.6, 52.5, 11.0))            # the same document read again
+  rec.observe_obd(live(105.4, 52.5, 11.0))            # a slow cycle: 2.8 s the count never covered
+  assert rec.obd_gap_s == pytest.approx(2.9)
+  rec.observe_obd(live(106.7, 1.2, 0.4, session='b'))   # the logger restarted: its counters start over, ours carry on
+  rec.observe_obd(live(108.0, 2.5, 0.9, session='b'))
+  assert rec.obd_gap_s == pytest.approx(2.9) and rec.obd_fuel_gal is not None
+  rec.observe_obd({'connected': True, 'drive': 'b', 'fuel_g': 1.2})   # an older logger: no fuel_s
+  assert rec.obd_gap_s is None and rec.obd_fuel_gal is not None
+  rec.observe_obd(None)
+  assert rec.obd_gap_s is None and rec.obd_fuel_gal is None
+
+
+def test_a_pause_in_the_bluedriver_fuel_marks_that_stretch_not_measured(tmp_path):
+  rec = Recorder(1450.0, 'drive', tmp_path)
+  engaged = NS(longActive=True, orientationNED=[0.0, 0.0, 0.0])
+  covered, grams = 0.0, 0.0
+  for i in range(1000):   # 50 s at 20 m/s: four 12.5 s stretches
+    t = i * 0.05
+    if i % 20 == 0:       # the BlueDriver's document once a second; it has no fuel reading from t = 15 to 18
+      paused = 15.0 < t <= 18.0
+      covered, grams = covered + (0.0 if paused or i == 0 else 1.0), grams + (0.0 if paused or i == 0 else 0.5)
+      rec.observe_obd(live(1000.0 + t, covered, grams))
+    rec.observe(t, car_state(), engaged)
+  rec.finish()
+  measured = [s.obd_fuel_gal is not None for s in rec.ledger.stretches]
+  assert measured == [True, False, True, True]
+  doc = json.loads((tmp_path / 'drives' / 'drive.json').read_text())
+  assert [st['obd_gal'] is not None for st in doc['stretches']] == measured
+  assert doc['total']['obd_distance'] == pytest.approx(0.75 * doc['total']['distance'], rel=0.02)   # the paused stretch is not judged

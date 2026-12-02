@@ -6,12 +6,13 @@ across drives are computed by summing those files, so there is no separate runni
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from dataclasses import asdict, fields
 from pathlib import Path
 
-from openpilot.starpilot.efficiency.ledger import FLOW_LEN, Stretch, Totals, summarize
+from openpilot.starpilot.efficiency.ledger import FLOW_LEN, Stretch, Totals, grade_class, summarize
 
 VERSION = 1
 # The wheel-speed factor the car's speed and distance are on now (opendbc hyundai interface, Elantra Hybrid: the
@@ -61,6 +62,77 @@ def rescale(doc: dict) -> dict:
         if isinstance(st.get(name), (int, float)):
           st[name] = st[name] * k
   doc['speed_factor'] = SPEED_FACTOR
+  return doc
+
+
+def stored_pitch_zero(root: Path | None = None) -> float:
+  """The pitch signal's constant nose-up reading (rad) as the judge last stored it (experiments.json 'corrections',
+  experiment_learn.pitch_zero); 0.0 while there is none."""
+  try:
+    root = default_root() if root is None else Path(root)
+    zero = json.loads((root / 'experiments.json').read_text())['corrections']['pitch_zero']
+    return float(zero) if isinstance(zero, (int, float)) and not isinstance(zero, bool) and abs(zero) < 0.1 else 0.0
+  except (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError):
+    return 0.0
+
+
+def _stretch_totals(s: dict) -> dict[str, float]:
+  """What one stretch record put into its context's totals, as far as the record keeps it (the steady-cruise energy
+  is not kept per stretch; the power-flow seconds are its shares of the stretch's time)."""
+  def num(name):
+    x = s.get(name)
+    return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) else 0.0
+  m, dur = num('m'), num('dur')
+  out = {'distance': m, 'duration': dur, 'propulsion': num('prop_j'), 'regen': num('regen_j'), 'friction': num('fric_j')}
+  if isinstance(s.get('obd_gal'), (int, float)):
+    out.update(obd_fuel_gal=num('obd_gal'), obd_distance=m, obd_soc_delta=num('soc_d'))
+  if num('dash_gal') != 0.0:
+    out.update(fuel_gal=num('dash_gal'), fuel_distance=m)
+  if isinstance(s.get('ev'), (int, float)) and isinstance(s.get('engine'), (int, float)):
+    out.update(ev_s=num('ev') * dur, engine_s=num('engine') * dur, regen_s=max(1.0 - num('ev') - num('engine'), 0.0) * dur)
+  return out
+
+
+SIGNED_TOTALS = ('obd_soc_delta', 'fuel_gal')   # totals that can be negative (the others never go below zero)
+
+
+def regrade(doc: dict, zero: float) -> dict:
+  """A stored drive with its grade classes (uphill / flat / downhill) on the pitch zero in force now, in place.
+
+  Each stretch record keeps its raw mean pitch, so its class can be worked out again whenever the zero is known
+  better: drives recorded before 2026-12-02 were classed on the raw pitch (which reads about +0.93 deg on level
+  ground), later ones on the zero stored when they began ('pz'). A stretch whose class changes takes its part of the
+  per-context totals with it, so old and new drives are compared on the same classes and the file needs no new
+  version. Sums over all contexts of a mode are unchanged. Not moved: the steady-cruise energy (not kept per stretch;
+  only the text report's waste ranking reads it) and stretches past the MAX_STRETCH_RECORDS a file keeps."""
+  if not isinstance(doc, dict):
+    return doc
+  contexts = doc.get('contexts') if isinstance(doc.get('contexts'), dict) else {}
+  for s in doc.get('stretches') or []:
+    if not isinstance(s, dict):
+      continue
+    ctx, pitch, graded_with = s.get('ctx'), s.get('pitch'), s.get('pz')
+    if (not isinstance(ctx, list) or len(ctx) != 4 or not isinstance(pitch, (int, float)) or isinstance(pitch, bool) or
+        not math.isfinite(pitch)):
+      continue
+    graded_with = graded_with if isinstance(graded_with, (int, float)) and not isinstance(graded_with, bool) else 0.0
+    if abs(zero - graded_with) < 1e-9:
+      continue   # classed with this very zero when it was recorded
+    grade = grade_class(pitch - zero)
+    if grade == ctx[1]:
+      continue
+    tail = [str(s.get('mode')), str(s.get('drive_mode') or 'unknown')]
+    old = contexts.get(KEY_SEPARATOR.join([*map(str, ctx), *tail]))
+    s['ctx'] = [ctx[0], grade, ctx[2], ctx[3]]
+    if not isinstance(old, dict):
+      continue
+    new = contexts.setdefault(KEY_SEPARATOR.join([*map(str, s['ctx']), *tail]), {})
+    for name, amount in _stretch_totals(s).items():
+      have = old.get(name, 0.0)
+      have = float(have) if isinstance(have, (int, float)) else 0.0
+      moved = amount if name in SIGNED_TOTALS else min(amount, max(have, 0.0))
+      old[name] = have - moved
+      new[name] = float(new.get(name, 0.0)) + moved
   return doc
 
 
@@ -146,10 +218,13 @@ def _drop_cold(doc: dict, contexts: dict[str, Totals]) -> None:
       t.obd_soc_delta -= float(s.get('soc_d') or 0.0)
 
 
-def load_totals(root: Path | None = None, warm_only: bool = False) -> tuple[Totals, dict[str, Totals], int]:
+def load_totals(root: Path | None = None, warm_only: bool = False,
+                pitch_zero: float | None = None) -> tuple[Totals, dict[str, Totals], int]:
   """Sum every stored drive: (overall, per-context, number of drives). Unreadable files are skipped. warm_only leaves
-  out cold-engine driving from the per-context totals (the comparison)."""
+  out cold-engine driving from the per-context totals (the comparison). The grade classes are brought onto pitch_zero
+  (regrade; None: the zero the judge stored under this root)."""
   root = default_root() if root is None else root
+  zero = stored_pitch_zero(root) if pitch_zero is None else pitch_zero
   overall, contexts, count = Totals(), {}, 0
   for path in sorted((root / "drives").glob("*.json")):
     try:
@@ -157,6 +232,7 @@ def load_totals(root: Path | None = None, warm_only: bool = False) -> tuple[Tota
       rescale(doc)
       if doc.get("version") != VERSION:
         continue
+      regrade(doc, zero)
       _add(overall, doc["total"])
       drive_contexts: dict[str, Totals] = {}
       for key, values in doc["contexts"].items():
@@ -171,10 +247,13 @@ def load_totals(root: Path | None = None, warm_only: bool = False) -> tuple[Tota
   return overall, contexts, count
 
 
-def load_drives(root: Path | None = None, warm_only: bool = False) -> list[tuple[str, float, dict[str, Totals]]]:
+def load_drives(root: Path | None = None, warm_only: bool = False,
+                pitch_zero: float | None = None) -> list[tuple[str, float, dict[str, Totals]]]:
   """Every stored drive as (drive id, distance in m, per-context totals), oldest name first. Unreadable files are skipped.
-  warm_only leaves out cold-engine driving from the per-context totals (the comparison)."""
+  warm_only leaves out cold-engine driving from the per-context totals (the comparison). The grade classes are brought
+  onto pitch_zero (regrade; None: the zero the judge stored under this root)."""
   root = default_root() if root is None else root
+  zero = stored_pitch_zero(root) if pitch_zero is None else pitch_zero
   drives = []
   for path in sorted((root / "drives").glob("*.json")):
     try:
@@ -182,6 +261,7 @@ def load_drives(root: Path | None = None, warm_only: bool = False) -> list[tuple
       rescale(doc)
       if doc.get("version") != VERSION:
         continue
+      regrade(doc, zero)
       contexts = {}
       for key, values in doc["contexts"].items():
         _add(contexts.setdefault(key, Totals()), values)

@@ -7,9 +7,10 @@ Per situation (category|context, as in experiment.py) there is a center (the bes
 normal) and a step per dial. An episode drives either the center or a probe: the center with one dial moved one step
 up or down. experiment_learn judges each probe against the center on the same roads (curve class, climate, season,
 corrected for climb and speed change); a probe that saves at least MIN_GAIN with CONFIDENCE becomes the new center
-(so it keeps moving the way that pays), and once both directions of a dial have been measured without beating the
-center, that dial's step halves (it closes in) until it reaches its finest step. A dial at its finest step with
-neither side winning is settled. Moves that cost time are only accepted while the whole set of centers stays within
+(so it keeps moving the way that pays; a second move the same way doubles the step again, up to its first size), and
+once both directions of a dial have been measured without beating the center, that dial's step halves (it closes in)
+until it reaches its finest step. A dial at its finest step with neither side winning is settled. Each season
+(outside-temperature band) keeps its own centers and steps. Moves that cost time are only accepted while the whole set of centers stays within
 the driver's 4 minutes per engaged hour (experiment.TIME_BUDGET_S_PER_H); each episode's time also counts against
 that drive's budget, and probes that cost time are not drawn once it is used.
 
@@ -21,7 +22,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 MPH = 0.44704
@@ -31,6 +32,13 @@ PULSE_GLIDE_ON_MPH = 0.75   # a Pulse and Glide band under this is off
 # that only looked like losses (under 3 % on a few noisy miles, at unmatched speeds) down to effects too small to
 # measure; they start again at the first step and the stored drives are judged again under the new rules.
 DIALS_EPOCH = 2
+# Each season (experiment_learn.SEASON_BANDS; cold is under 10 C) keeps its own centers and steps (2026-12-02): the
+# judge only weighs the current season's driving, but the state was one for the whole year, so the warm season's
+# centers and its narrowed steps carried straight into the cold. In experiments.json the season in force stays where
+# it always was ('dials': {'category|context': ...}, what the experimenter reads), named by '_season'; every season's
+# state is kept under '_seasons'. A file without them is the current season's state.
+SEASON_KEY, SEASONS_KEY = '_season', '_seasons'
+ANY_SEASON = 'any'   # no outside temperature reading yet
 # Situations learned once for every speed (experiment.POOLED, 2026-11-25): their older per-band states are dropped, so
 # they start over from normal (the stop dials had also been halved down to untestable steps by false vetoes).
 POOLED = ('follow', 'hold', 'stop', 'approach')
@@ -136,6 +144,9 @@ class Situation:
   step: dict[str, float]
   cost_min_per_100mi: float = 0.0   # the center's extra time over normal driving
   moves: int = 0
+  # dial key -> the direction (+1 / -1) of its last move, until its step next halves: a second move the same way
+  # doubles the step (experiment_learn.judge_dials)
+  last: dict[str, int] = field(default_factory=dict)
 
   def probes(self, category: str) -> list[tuple[str, str, int]]:
     """(variant, dial key, direction) for every one-step move of one dial that stays in range."""
@@ -153,42 +164,105 @@ class Situation:
 
   def as_doc(self) -> dict:
     return {'center': self.center, 'step': self.step, 'cost_min_per_100mi': round(self.cost_min_per_100mi, 3),
-            'moves': self.moves}
+            'moves': self.moves, **({'last': self.last} if self.last else {})}
+
+  def copy(self) -> Situation:
+    return Situation(dict(self.center), dict(self.step), self.cost_min_per_100mi, self.moves, dict(self.last))
 
 
 def new_situation(category: str) -> Situation:
   return Situation(start_values(category), {d.key: d.step for d in DIALS[category]})
 
 
-def load_state(path: Path | None) -> dict[str, Situation]:
-  """'category|context' -> Situation; {} (start over) when there is no valid state of this DIALS_EPOCH."""
+def _situations(dials: dict) -> dict[str, Situation]:
+  """'category|context' -> Situation out of one stored state (keys that are not a situation of today are left out)."""
+  out = {}
+  for key, s in dials.items():
+    category = key.split('|')[0]
+    if key.startswith('_') or category not in DIALS or not isinstance(s, dict):
+      continue
+    if category in POOLED and key != f'{category}|all':
+      continue   # a per-band state from before the pooling
+    if category == 'accelerate' and key.split('|', 1)[1] not in ACCELERATE_CONTEXTS:
+      continue
+    center = decode(category, encode(category, s.get('center', {})))
+    step = s.get('step', {})
+    if center is None or not isinstance(step, dict):
+      continue
+    steps = {d.key: min(d.step, max(d.finest, float(step.get(d.key, d.step)))) for d in DIALS[category]}
+    last = s.get('last') if isinstance(s.get('last'), dict) else {}
+    out[key] = Situation(center, steps, float(s.get('cost_min_per_100mi', 0.0)), int(s.get('moves', 0)),
+                         {d.key: int(last[d.key]) for d in DIALS[category] if last.get(d.key) in (1, -1)})
+  return out
+
+
+def _dials_doc(path: Path | None) -> dict | None:
+  """The 'dials' part of experiments.json, or None when there is no valid one of this DIALS_EPOCH."""
   try:
     doc = json.loads(path.read_text()) if path is not None else {}
     dials = doc.get('dials', {}) if isinstance(doc, dict) else {}
-    if not isinstance(dials, dict) or dials.get('_epoch') != DIALS_EPOCH:
-      return {}
-    out = {}
-    for key, s in dials.items():
-      category = key.split('|')[0]
-      if key.startswith('_') or category not in DIALS or not isinstance(s, dict):
-        continue
-      if category in POOLED and key != f'{category}|all':
-        continue   # a per-band state from before the pooling
-      if category == 'accelerate' and key.split('|', 1)[1] not in ACCELERATE_CONTEXTS:
-        continue
-      center = decode(category, encode(category, s.get('center', {})))
-      step = s.get('step', {})
-      if center is None or not isinstance(step, dict):
-        continue
-      steps = {d.key: min(d.step, max(d.finest, float(step.get(d.key, d.step)))) for d in DIALS[category]}
-      out[key] = Situation(center, steps, float(s.get('cost_min_per_100mi', 0.0)), int(s.get('moves', 0)))
-    return out
+    return dials if isinstance(dials, dict) and dials.get('_epoch') == DIALS_EPOCH else None
   except (OSError, ValueError, TypeError, AttributeError):
+    return None
+
+
+def load_state(path: Path | None) -> dict[str, Situation]:
+  """'category|context' -> Situation of the season in force (what the experimenter drives); {} (start over) when
+  there is no valid state of this DIALS_EPOCH."""
+  try:
+    dials = _dials_doc(path)
+    return _situations(dials) if dials is not None else {}
+  except (ValueError, TypeError, AttributeError):
     return {}
 
 
-def state_doc(state: dict[str, Situation]) -> dict:
-  return {'_epoch': DIALS_EPOCH, **{k: s.as_doc() for k, s in sorted(state.items())}}
+def load_seasons(path: Path | None) -> tuple[str | None, dict[str, dict[str, Situation]]]:
+  """(the season the stored state in force belongs to, season -> its state). A file from before the seasons were
+  kept apart has neither: (None, {}), and its state (load_state) is taken as the current season's."""
+  try:
+    dials = _dials_doc(path) or {}
+    seasons = dials.get(SEASONS_KEY)
+    named = dials.get(SEASON_KEY)
+    return (named if isinstance(named, str) else None,
+            {k: _situations(v) for k, v in seasons.items() if isinstance(k, str) and isinstance(v, dict)}
+            if isinstance(seasons, dict) else {})
+  except (ValueError, TypeError, AttributeError):
+    return None, {}
+
+
+def from_other_season(state: dict[str, Situation]) -> dict[str, Situation]:
+  """A season with no state of its own yet starts where another season ended up (a sensible first guess), but
+  searches from there at the first steps again: what was narrowed down in the warm is not known in the cold."""
+  return {key: Situation(dict(s.center), {d.key: d.step for d in DIALS[key.split('|')[0]]}, s.cost_min_per_100mi)
+          for key, s in state.items()}
+
+
+def season_state(path: Path | None, season: str | None) -> tuple[dict[str, Situation], dict[str, dict[str, Situation]]]:
+  """(the state to judge this season from, every season's stored state). The season's own state when it has one; a
+  file without seasons is this season's; otherwise the state in force (another season's) as a starting point."""
+  season = season or ANY_SEASON
+  current = load_state(path)
+  named, seasons = load_seasons(path)
+  if named is not None:
+    seasons[named] = current   # the state in force is the newest word on its season
+  if season in seasons:
+    return {k: s.copy() for k, s in seasons[season].items()}, seasons
+  if named is None:
+    return current, seasons
+  return from_other_season(current), seasons
+
+
+def state_doc(state: dict[str, Situation], season: str | None = None,
+              seasons: dict[str, dict[str, Situation]] | None = None) -> dict:
+  """The 'dials' part of experiments.json: the state in force and, with a season, every season's state (this one's
+  replaced by `state`)."""
+  doc = {'_epoch': DIALS_EPOCH, **{k: s.as_doc() for k, s in sorted(state.items())}}
+  if season is not None or seasons:
+    season = season or ANY_SEASON
+    kept = {**(seasons or {}), season: state}
+    doc[SEASON_KEY] = season
+    doc[SEASONS_KEY] = {name: {k: s.as_doc() for k, s in sorted(st.items())} for name, st in sorted(kept.items())}
+  return doc
 
 
 # ---------- what a setting does to the plan, and what it costs in time ----------
@@ -324,6 +398,17 @@ def episode_time_s(category: str, values: dict[str, float], *, v_ego: float, v_t
     ease = min(values['e'] * MPH, dv)
     extra += ease / 2.0 * (1.0 / (0.675 * a) - 1.0 / a)   # the taper averages about two thirds of the rate
   return max(extra, 0.0)
+
+
+def capped_accel_time_s(cap: float, normal: float, v: float, v_target: float, dt: float) -> float:
+  """Extra seconds per dt while a setting caps the acceleration below the normal one and the car is under the speed
+  it is heading for (v_target: the set speed, or a slower car ahead's): the share of the acceleration taken away
+  times how far under that speed the car still is. 2026-12-02: softer acceleration behind a car (follow a), to stay
+  electric (ev a) and a gentler climb back with no dip allowed (hold k, d 0) were charged no time at all, so their
+  minutes never counted against the driver's 4 per hour."""
+  if not (normal > 0 and v_target > v and cap < normal):
+    return 0.0
+  return dt * (1.0 - max(cap, 0.0) / normal) * (v_target - v) / max(v_target, 1.0)
 
 
 def ongoing_time_s(category: str, values: dict[str, float], v_target: float, dt: float) -> float:

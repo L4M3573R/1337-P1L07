@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from openpilot.starpilot.efficiency import coolant_backfill, compare, experiment_learn, learner, levers, speed_curve, trend, trips
+from openpilot.starpilot.efficiency.store import regrade
 
 
 def pull(hosts: list[str], local: Path, key: str) -> str | None:
@@ -43,6 +44,15 @@ def pull(hosts: list[str], local: Path, key: str) -> str | None:
   return None
 
 
+def saving_text(c: dict) -> str:
+  """One comparison entry of the summary as text: the saving with its 90 % range by drive, on how many matched miles."""
+  if not c.get('ready') or c.get('comma_saving') is None:
+    return f"not enough matched miles yet ({c.get('matched_miles', 0):.1f})"
+  spread = c.get('saving_range')
+  around = f" (90% of resampled drives: {spread[0]:+.1%} to {spread[1]:+.1%})" if spread else ' (no range: too few drives)'
+  return f"comma {c['comma_saving']:+.1%} fuel saved{around} on {c['matched_miles']:.0f} matched mi"
+
+
 def stored_drives(local: Path) -> list[tuple[float, list[dict]]]:
   from openpilot.starpilot.efficiency.store import rescale
   drives = []
@@ -55,49 +65,54 @@ def stored_drives(local: Path) -> list[tuple[float, list[dict]]]:
   return sorted(drives, key=lambda d: d[0])
 
 
-def learner_ledger(local: Path, points: list) -> dict | None:
+def learner_ledger(local: Path, points: list, pitch_zero: float | None = None) -> dict | None:
   """The self-learner's own ledger: comma-driven drives from the start mark to the next fill-up after it (the tank
-  tracker's finished-tank record, the same fill-up that resets the fuel tile; the gauge-based fill guess is too noisy)."""
-  from openpilot.starpilot.efficiency.ledger import Totals
-  from openpilot.starpilot.efficiency.store import KEY_SEPARATOR, load_drives
+  tracker's finished-tank record, the same fill-up that resets the fuel tile; the gauge-based fill guess is too noisy).
+  The fill-up is placed by the drive it was seen in where the record names it ('filled_drive'): drives before that
+  one are the ledger's. The record's 'ended' time is only used for older records (2026-12-02: it was the comma's clock
+  a few seconds into the drive, which can still read an earlier day, so the ledger could end early or never)."""
+  from openpilot.starpilot.efficiency.store import load_drives
   try:
     start = float(json.loads((local / 'learner_ledger.json').read_text())['start'])
   except (OSError, ValueError, TypeError, KeyError):
     return None
-  fills = []
+  fills = []   # (when, the drive the fill was seen in or None)
   try:
     for entry in json.loads((local / 'tank_history.json').read_text()):
-      fills.append(time.mktime(time.strptime(entry['ended'], '%Y-%m-%d %H:%M')))
-  except (OSError, ValueError, TypeError, KeyError):
+      if isinstance(entry, dict) and (t := compare.fill_time(entry)) is not None:
+        fills.append((t, entry.get('filled_drive') if isinstance(entry.get('filled_drive'), str) else None))
+  except (OSError, ValueError, TypeError):
     pass
-  end = min((t for t in fills if t > start), default=None)
-  inside = lambda t: t >= start and (end is None or t < end)  # noqa: E731
+  end, end_drive = min(((t, d) for t, d in fills if t > start), key=lambda f: f[0], default=(None, None))
+  saved = {}   # when each drive file was last saved -> its drive id (the points only carry the time)
+  for path in (local / 'drives').glob('*.json'):
+    try:
+      saved[path.stat().st_mtime] = path.stem
+    except OSError:
+      continue
+
+  def inside(t: float, drive: str | None = None) -> bool:
+    if t < start:
+      return False
+    if end_drive is not None and drive is not None:
+      return drive < end_drive
+    return end is None or t < end
+
   rows, miles, gal = [], 0.0, 0.0
   for p in points:
-    if inside(p.t) and p.comma_mi > 0 and p.comma_mpg:
+    if inside(p.t, saved.get(p.t)) and p.comma_mi > 0 and p.comma_mpg:
       miles += p.comma_mi
       gal += p.comma_mi / p.comma_mpg
       rows.append({'date': time.strftime('%m-%d %H:%M', time.localtime(p.t)), 'comma_mi': round(p.comma_mi, 2),
                    'comma_mpg': round(p.comma_mpg, 1), 'running_mpg': round(miles / gal, 1)})
-  window = set()
-  for drive, _, _ in load_drives(local):
-    try:
-      if inside((local / 'drives' / f'{drive}.json').stat().st_mtime):
-        window.add(drive)
-    except OSError:
-      continue
-  contexts: dict[tuple, Totals] = {}
-  for drive, _, by_key in load_drives(local, warm_only=True):
-    for key, t in by_key.items():
-      parts = tuple(key.split(KEY_SEPARATOR))
-      who = parts[4] if len(parts) > 4 else ''
-      if who == 'driver' or (who in compare.COMMA_MODES and drive in window):
-        contexts.setdefault(parts, Totals()).add_totals(t)
-  c = compare.compare(contexts)
+  window = {drive for t, drive in saved.items() if inside(t, drive)}
+  c = compare.compare_drives(load_drives(local, warm_only=True, pitch_zero=pitch_zero), window=window)
   return {'start': time.strftime('%m-%d %H:%M', time.localtime(start)),
           'ended_at_fill': time.strftime('%m-%d %H:%M', time.localtime(end)) if end else None,
+          'ended_before_drive': end_drive,
           'drives': rows, 'comma_miles': round(miles, 2), 'comma_mpg': round(miles / gal, 1) if gal else None,
-          'vs_you': {'matched_miles': round(c.matched_miles, 2), 'ready': c.ready, 'comma_saving': c.comma_saving}}
+          'vs_you': {'matched_miles': round(c.matched_miles, 2), 'ready': c.ready, 'comma_saving': c.comma_saving,
+                     'saving_range': list(c.saving_range) if c.saving_range else None}}
 
 
 def pump_tanks(local: Path) -> list[dict]:
@@ -176,12 +191,23 @@ def summarize(local: Path, host: str | None, gas_price: float | None = None, tan
     'you_avg': trend.rolling(you), 'comma_avg': trend.rolling(comma),
     'comparison': {},
   }
+  drives = stored_drives(local)
+  all_drives = [rs for _, rs in drives]
+  # The road and speed corrections, fitted once on this copy of the drives as the judge fits them on the comma, and
+  # handed to everything below. With them comes the pitch signal's zero (about +0.93 deg): the grade classes of the
+  # comparison, the learner and the trip tables are brought onto it here (2026-12-02; they were on the raw pitch).
+  corrections = experiment_learn.fit_corrections(all_drives)
+  zero = corrections.get('pitch_zero') or 0.0
+  out['corrections'] = corrections
+  for rs in all_drives:
+    regrade({'stretches': rs}, zero)
   for label, modes in (('all', compare.COMMA_MODES), ('chill', ('chill',)), ('experimental', ('experimental',)),
                        ('pulse-glide', ('pulse-glide',))):
-    c = compare.stored_comparison(local, modes)
+    c = compare.stored_comparison(local, modes, pitch_zero=zero)
     out['comparison'][label] = {'matched_miles': round(c.matched_miles, 2), 'contexts': c.contexts, 'ready': c.ready,
-                                'comma_saving': c.comma_saving, 'fuel_only_saving': c.fuel_saving}
-  drives = stored_drives(local)
+                                'comma_saving': c.comma_saving, 'fuel_only_saving': c.fuel_saving,
+                                # the 90 % range of comma_saving, whole drives resampled (None: too few drives yet)
+                                'saving_range': list(c.saving_range) if c.saving_range else None}
   records = [r for _, rs in drives for r in rs]
   out['trips'] = [{'date': time.strftime('%m-%d %H:%M', time.localtime(t)), **trips.drive_summary(t, rs, gas_price)}
                   for t, rs in drives if rs]
@@ -189,15 +215,15 @@ def summarize(local: Path, host: str | None, gas_price: float | None = None, tan
   out['drive_modes_vs_eco'] = trips.drive_mode_comparison(records)
   out['fill_ups'] = trips.fill_ups(drives, tank_gal)
   out['tank_check'] = trips.tank_check(drives, tank_gal)
-  all_drives = [rs for _, rs in drives]
-  out['speed_curve'] = speed_curve.speed_curve(all_drives)
-  out['speed_conditions'] = speed_curve.condition_tables(all_drives, None, experiment_learn.current_season(all_drives),
+  out['speed_curve'] = speed_curve.speed_curve(all_drives, corrections=corrections)
+  out['speed_conditions'] = speed_curve.condition_tables(all_drives, corrections, experiment_learn.current_season(all_drives),
                                                          speed_curve.current_climate(all_drives),
                                                          mode=speed_curve.current_mode(all_drives))
-  out['speed_by_mode'] = {m: speed_curve.table(speed_curve.speed_curve(all_drives, keep=lambda st, m=m: st.get('drive_mode') == m))
+  out['speed_by_mode'] = {m: speed_curve.table(speed_curve.speed_curve(all_drives, corrections=corrections,
+                                                                       keep=lambda st, m=m: st.get('drive_mode') == m))
                           for m in sorted({st.get('drive_mode') for d in all_drives for st in d if isinstance(st.get('drive_mode'), str)} - {'unknown'})}
-  out['learner'] = learner.learn_stored(local)
-  out['learner_ledger'] = learner_ledger(local, points)
+  out['learner'] = learner.learn_stored(local, pitch_zero=zero)
+  out['learner_ledger'] = learner_ledger(local, points, zero)
   out['pump_tanks'] = pump_tanks(local)
   out['pump_scale'] = pump_scale(out['pump_tanks'])
   if out['pump_scale']:
@@ -230,7 +256,8 @@ def main():
   args.out.write_text(json.dumps(out, indent=1))
   n = len(out['drives'])
   print(f"pulled from {host or 'nowhere (using the last copy)'}: {n} drives with measured fuel")
-  print('comparison:', out['comparison']['all'])
+  for label, c in out['comparison'].items():
+    print(f'comparison {label:13s}', saving_text(c))
   for tk in out['pump_tanks']:
     print(f"tank {tk['since']} .. {tk['filled']}: {tk['miles']} mi / {tk['pump_gal']} gal = {tk['mpg']} mpg real, comma drove " +
           f"{tk['comma_share']}, BlueDriver counted {tk['bluedriver_gal']} gal (reads low {tk['bluedriver_reads_low']})")

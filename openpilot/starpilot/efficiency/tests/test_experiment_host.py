@@ -92,8 +92,43 @@ def test_a_new_veto_is_merged_with_the_file_not_written_over_it(tmp_path):
   (tmp_path / 'vetoes.json').write_text(json.dumps({'epoch': ex.VETO_EPOCH, 'vetoes': {'accelerate|30-45|gentle': 1}}))
   h.exp.vetoes['follow|30-45|smooth'] = 1
   h.sample(sm(), NS(owner=Owner()), drive=1, force_stop_forcing=False)
+  from openpilot.starpilot import background_io
+  assert background_io.SAVER.flush()   # the planner's loop hands the write to the saver thread
   saved = json.loads((tmp_path / 'vetoes.json').read_text())['vetoes']
   assert saved == {'accelerate|30-45|gentle': 1, 'follow|30-45|smooth': 1}
+
+
+def test_saving_a_veto_does_not_make_the_planner_wait_for_the_disk(tmp_path, monkeypatch):
+  # 2026-12-02: the veto file is synced before its rename, and that ran inside plannerd's 20 Hz loop
+  import time
+  from openpilot.starpilot import background_io as bio
+  real_write = bio.write_synced
+
+  def slow_disk(path, text):
+    time.sleep(0.5)
+    real_write(path, text)
+  monkeypatch.setattr(bio, 'write_synced', slow_disk)
+  h = host(tmp_path)
+  h._new_drive(1)
+  h.sample(sm(), NS(owner=Owner()), drive=1, force_stop_forcing=False)   # the first cycle of a drive loads its modules
+  h.exp.vetoes['follow|30-45|smooth'] = 2
+  started = time.monotonic()
+  assert h.sample(sm(), NS(owner=Owner()), drive=1, force_stop_forcing=False) is not None
+  assert time.monotonic() - started < 0.2
+  assert h.saved_vetoes == {'follow|30-45|smooth': 2}        # the loop already counts it as kept
+  assert bio.SAVER.flush()
+  assert ex.load_vetoes(tmp_path / 'vetoes.json') == {'follow|30-45|smooth': 2}
+  assert [p.name for p in tmp_path.iterdir() if 'vetoes' in p.name] == ['vetoes.json']   # no temp file left
+
+
+def test_the_veto_file_is_still_written_at_once_outside_the_loop(tmp_path, monkeypatch):
+  from openpilot.starpilot import background_io as bio
+  later = []
+  monkeypatch.setattr(bio, 'save_later', lambda path, text: later.append(path))
+  ex.save_vetoes(tmp_path / 'vetoes.json', {'stop|all|r1.50': 2})
+  assert later == [] and ex.load_vetoes(tmp_path / 'vetoes.json') == {'stop|all|r1.50': 2}
+  ex.save_vetoes(tmp_path / 'other.json', {'stop|all|r1.50': 2}, background=True)
+  assert later == [tmp_path / 'other.json'] and not (tmp_path / 'other.json').exists()
 
 
 def test_stop_distance_is_the_nearer_of_force_stop_and_a_stopped_car():

@@ -63,3 +63,26 @@ def test_pc_summary_from_a_local_copy(tmp_path):
   assert out['comparison']['pulse-glide']['matched_miles'] == pytest.approx(30.0)
   assert out['comparison']['all']['comma_saving'] == pytest.approx(0.2)
   assert out['comparison']['chill']['matched_miles'] == 0
+
+
+def test_pc_summary_uses_the_pitch_zero_for_its_speed_tables_and_grade_classes(tmp_path):
+  # 2026-12-02 review: the PC tables were said to use zero 0. Every stretch here reads +0.028 rad: the sensor's 0.016
+  # and 1.2 % of true rise, which is level road for the tables ("uphill" starts at 2 %) and was "uphill" on the raw pitch.
+  from openpilot.starpilot.efficiency.pc_summary import summarize
+  drives = tmp_path / 'drives'
+  drives.mkdir()
+  level = {'dur': 15.0, 'm': 400.0, 'mode': 'chill', 'ctx': ['45-60 mph', 'flat', 'straight', 'open road'], 'pitch': 0.016,
+           'obd_gal': 0.008, 'soc_d': 0.0, 'v0': 26.7, 'v1': 26.7, 'drive_mode': 'eco'}
+  rise = level | {'ctx': ['45-60 mph', 'uphill', 'straight', 'open road'], 'pitch': 0.028, 'obd_gal': 0.010}
+  for i in range(4):
+    d = {'version': 1, 'drive': f'2026112{i}-080000-1', 'total': {}, 'contexts': {},
+         'stretches': [s | {'t': 15.0 * n} for n, s in enumerate([level] * 60 + [rise] * 10)]}
+    (drives / f"{d['drive']}.json").write_text(json.dumps(d))
+  out = summarize(tmp_path, None)
+  assert out['corrections']['pitch_zero'] == pytest.approx((60 * 0.016 + 10 * 0.028) / 70, abs=1e-4)
+  flat, uphill = out['speed_conditions']['flat'][-1], out['speed_conditions']['uphill'][-1]   # the 'all driving' tables
+  assert flat['60']['mi'] == pytest.approx(4 * 70 * 400.0 / 1609.344, abs=0.2) and uphill == {}
+  # (the tables already got that zero before: asked for without corrections, speed_curve fits its own, zero included)
+  from openpilot.starpilot.efficiency import speed_curve
+  from openpilot.starpilot.efficiency.pc_summary import stored_drives
+  assert speed_curve.condition_tables([rs for _, rs in stored_drives(tmp_path)], None)['uphill'][-1] == {}

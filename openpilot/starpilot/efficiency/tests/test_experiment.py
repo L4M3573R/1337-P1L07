@@ -351,3 +351,17 @@ def test_hold_flat_never_flickers_at_the_band_edge():
   assert p.accel_max != 0.0                                # still climbing half a mile an hour under
   p = exp.sample(cruise(2.15, v=40 * MPH - 0.1 * MPH, grade=0.0))
   assert p.accel_max == 0.0                                # back at the set speed: off the throttle again
+
+
+def test_smooth_following_and_gentle_electric_cost_time_in_the_fixed_variants():
+  # 2026-12-02: both cap the acceleration but were not in COSTS_TIME: drawn with the budget used up, charged nothing
+  assert ('follow', 'smooth') in ex.COSTS_TIME and ('ev', 'gentle') in ex.COSTS_TIME
+  exp = Experimenter()
+  exp.spent_s = 1000.0   # far over budget
+  assert {exp.draw('follow', 'all') for _ in range(50)} == {'normal'} and {exp.draw('ev', 'ev') for _ in range(50)} == {'normal'}
+  exp = Experimenter()
+  exp.draw = lambda category, context: 'smooth'
+  for i in range(200):   # 10 s, 5 m/s under the car ahead at 0.6 of the planner's 0.8 m/s2
+    plan = exp.sample(Frame(i * 0.05, 25.0, 33.0, True, lead_gap_s=1.8, lead_d_m=45.0, lead_v=30.0))
+  assert plan.tag == 'follow|all|smooth' and plan.accel_max == ex.FOLLOW_SMOOTH_ACCEL
+  assert exp.spent_s == pytest.approx(199 * 0.05 * 0.25 * 5.0 / 30.0)

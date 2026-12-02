@@ -216,3 +216,112 @@ def test_fills_that_never_happened_are_removed_and_the_real_tank_is_whole_again(
   assert history[1]['fill_drive'] == '20261116-123954-1907' and history[1]['tank_miles'] == 48.0
   assert history[1]['comma_miles'] == 48.0 and history[1]['pump_gal'] == 8.757
   assert repair_tank_history(tmp_path) == []                      # and running it again changes nothing
+
+
+# ---- 2026-12-02: the tank history names the drive the fill-up was seen in; the saving comes with a range by drive ----
+def test_the_history_entry_is_written_once_the_drive_has_its_id_and_carries_it(tmp_path, monkeypatch):
+  from openpilot.starpilot.efficiency import efficiencyd
+  from openpilot.starpilot.efficiency.compare import load_tank_history
+  from openpilot.starpilot.efficiency.tank import save
+  monkeypatch.setattr(efficiencyd, 'drive_id', lambda: '20261123-123558-8252')
+  _drive(tmp_path, '20261101-080000-1', 'driver', 10, 0.25)
+  _drive(tmp_path, '20261110-080000-1', 'chill', 10, 0.20)
+  save(_tank(10.0, fill_drive='20261110-080000-1'), tmp_path / 'tank.json')
+  rec = efficiencyd.Recorder(1500.0, None, tmp_path)
+  rec.tank.last_level = 8.0
+  for _ in range(15):   # the gauge jumped a few seconds into the drive: no drive id yet, the clock not yet trusted
+    rec.observe_obd({'connected': True, 'fuel_level': 94.0, 'fuel_g': 0.0, 'drive': 'x'})
+  assert rec.tank.fills_seen == 2 and load_tank_history(tmp_path) == []   # nothing is stamped by that clock
+  rec.save()
+  entry, = load_tank_history(tmp_path)
+  assert entry['filled_drive'] == '20261123-123558-8252' == rec.tank.fill_drive
+  assert entry['ended'] == '2026-11-23 12:35'                             # the drive's own name, not the clock at the pump
+  assert entry['fill_drive'] == '20261110-080000-1' and entry['comma_saving'] == pytest.approx(0.2)
+  rec.save()
+  assert len(load_tank_history(tmp_path)) == 1                            # once
+
+
+def test_the_drive_the_fill_was_seen_in_belongs_to_the_new_tank(tmp_path):
+  from openpilot.starpilot.efficiency.compare import record_finished_tank
+  _drive(tmp_path, '20261101-080000-1', 'driver', 10, 0.25)
+  _drive(tmp_path, '20261110-080000-1', 'chill', 10, 0.20)
+  _drive(tmp_path, '20261120-080000-1', 'chill', 10, 0.50)   # already saved when the entry is written
+  ended = record_finished_tank(tmp_path, _tank(10.0, fill_drive='20261110-080000-1'), filled_drive='20261120-080000-1')
+  assert ended['comma_miles'] == 10.0 and ended['comma_saving'] == pytest.approx(0.2) and ended['ended'] == '2026-11-20 08:00'
+
+
+def test_the_learner_ledger_ends_at_the_drive_the_fill_was_seen_in_not_at_a_clock_stamp(tmp_path):
+  import json
+  import os
+  import time
+  from openpilot.starpilot.efficiency import trend
+  from openpilot.starpilot.efficiency.pc_summary import learner_ledger
+  day = lambda d: time.mktime((2026, 11, d, 9, 0, 0, 0, 0, -1))   # noqa: E731
+  for d, who in ((18, 'driver'), (19, 'chill'), (20, 'chill'), (21, 'chill'), (22, 'chill')):
+    _drive(tmp_path, f'202611{d}-080000-1', who, 10, 0.25 if who == 'driver' else 0.20)
+    os.utime(tmp_path / 'drives' / f'202611{d}-080000-1.json', (day(d), day(d)))
+  (tmp_path / 'learner_ledger.json').write_text(json.dumps({'start': day(18) + 3600.0}))
+  # the fill-up was seen in the drive of the 21st, while the comma's clock still read a day in October
+  history = [{'ended': '2026-10-12 08:00', 'fill_drive': '20261116-080000-1', 'filled_drive': '20261121-080000-1',
+              'tank_miles': 20.0, 'comma_miles': 20.0, 'matched_miles': 10.0, 'ready': True, 'comma_saving': 0.2}]
+  (tmp_path / 'tank_history.json').write_text(json.dumps(history))
+  ledger = learner_ledger(tmp_path, trend.load_points(tmp_path))
+  assert [row['date'][:5] for row in ledger['drives']] == ['11-19', '11-20']   # it ran on to the 22nd before
+  assert ledger['comma_miles'] == pytest.approx(20.0) and ledger['ended_before_drive'] == '20261121-080000-1'
+  assert ledger['vs_you']['matched_miles'] == pytest.approx(10.0)
+  # an older record without the drive still ends the ledger by its time
+  history[0] = {'ended': '2026-11-20 12:00', 'fill_drive': None, 'comma_saving': 0.2}
+  (tmp_path / 'tank_history.json').write_text(json.dumps(history))
+  ledger = learner_ledger(tmp_path, trend.load_points(tmp_path))
+  assert [row['date'][:5] for row in ledger['drives']] == ['11-19', '11-20']
+
+
+def _many_drives(root, comma_gal):
+  for i, gal in enumerate(comma_gal):
+    from openpilot.starpilot.efficiency.ledger import Stretch
+    save_drive(f'202611{10 + i}-080000-1',
+               [Stretch('driver', 0.0, 600.0, distance=10 * MILE, obd_first=0.0, obd_last=0.25, coolant_min=90.0),
+                Stretch('chill', 600.0, 1200.0, distance=10 * MILE, obd_first=0.0, obd_last=gal, coolant_min=90.0)], root)
+
+
+def test_the_saving_comes_with_a_range_from_resampling_whole_drives(tmp_path):
+  _many_drives(tmp_path, [0.20, 0.21, 0.19, 0.24, 0.22, 0.18, 0.23, 0.20])   # the comma: 40 to 55 mpg drive by drive
+  c = stored_comparison(tmp_path)
+  low, high = c.saving_range
+  assert c.comma_saving == pytest.approx(1 - 1.67 / 2.0)
+  assert low < c.comma_saving < high and 0.02 < high - low < 0.15       # a few points either way, from eight drives
+  assert stored_comparison(tmp_path).saving_range == c.saving_range     # the same drives, the same range
+  assert stored_comparison(tmp_path, spread=False).saving_range is None
+
+
+def test_no_range_from_too_few_drives_and_none_from_drives_that_all_agree(tmp_path):
+  _many_drives(tmp_path, [0.20, 0.24])
+  c = stored_comparison(tmp_path)
+  assert c.ready and c.saving_range is None                              # two drives say nothing about the scatter
+  _many_drives(tmp_path, [0.20] * 6)
+  c = stored_comparison(tmp_path)
+  assert c.saving_range == pytest.approx((0.2, 0.2))
+
+
+def test_the_headline_shows_the_range_only_when_there_is_one():
+  from openpilot.starpilot.efficiency.compare import Comparison
+  assert headline(Comparison(49.0, 3, 1.0, 0.9, 49.0, saving_range=(0.04, 0.15))) == 'comma saves 10% (4-15) fuel · 49 mi'
+  assert headline(Comparison(49.0, 3, 1.0, 0.9, 49.0)) == 'comma saves 10% fuel · 49 mi'
+  assert headline(Comparison(49.0, 3, 1.0, 1.05, 49.0, saving_range=(-0.09, -0.01))) == 'comma uses 5% (1-9) more fuel · 49 mi'
+  assert headline(Comparison(49.0, 3, 1.0, 0.98, 49.0, saving_range=(-0.03, 0.07))) == 'comma saves 2% (-3 to 7) fuel · 49 mi'
+
+
+def test_the_range_reaches_the_pc_summary_the_report_and_the_tank_history(tmp_path):
+  from openpilot.starpilot.efficiency.compare import record_finished_tank
+  from openpilot.starpilot.efficiency.pc_summary import saving_text, summarize
+  from openpilot.starpilot.efficiency.report import stored_report
+  _many_drives(tmp_path, [0.20, 0.21, 0.19, 0.24, 0.22, 0.18, 0.23, 0.20])
+  out = summarize(tmp_path, None)
+  low, high = out['comparison']['all']['saving_range']
+  assert low < out['comparison']['all']['comma_saving'] < high
+  assert out['comparison']['pulse-glide']['saving_range'] is None        # nothing matched: no range
+  text = saving_text(out['comparison']['all'])
+  assert f'{low:+.1%} to {high:+.1%}' in text and '80 matched mi' in text
+  assert f'(90% of resampled drives: {low:+.1%} to {high:+.1%})' in stored_report(tmp_path)
+  ended = record_finished_tank(tmp_path, _tank(80.0, fill_drive='20261110-080000-1'), now=0)
+  assert ended['saving_range'] == [round(low, 4), round(high, 4)]

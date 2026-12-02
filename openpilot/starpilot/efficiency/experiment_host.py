@@ -73,11 +73,8 @@ def testing(root: Path) -> dict:
 
 def pitch_zero(root: Path) -> float:
   """The constant nose-up reading of the pitch signal, as the judge last measured it (experiments.json)."""
-  try:
-    zero = json.loads((root / 'experiments.json').read_text())['corrections']['pitch_zero']
-    return float(zero) if isinstance(zero, (int, float)) and abs(zero) < 0.1 else 0.0
-  except (OSError, ValueError, TypeError, KeyError, AttributeError):
-    return 0.0
+  from openpilot.starpilot.efficiency.store import stored_pitch_zero
+  return stored_pitch_zero(root)
 
 
 def stop_distance(force_stop_m: float | None, lead) -> float | None:
@@ -241,7 +238,7 @@ class ExperimentHost:
           merged[key] = max(merged.get(key, 0), count)
         self.exp.vetoes = dict(merged)
         self.saved_vetoes = dict(merged)
-        save_vetoes(path, merged)
+        save_vetoes(path, merged, background=True)   # this is the planner's loop: the synced write happens off it
       self._apply_pulse_glide(plan, owner)
       if now >= self.next_status or plan.tag != self.last_tag:
         self.next_status = now + STATUS_WRITE_S

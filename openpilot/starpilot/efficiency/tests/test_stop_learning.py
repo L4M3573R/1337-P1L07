@@ -165,3 +165,45 @@ def test_an_approach_is_scored_over_a_fixed_stretch_of_road():
 def test_the_evidence_bar_is_lower():
   assert (el.DIAL_MIN_MILES, el.DIAL_MIN_EPISODES, el.DIAL_MIN_DRIVES) == (4.0, 12, 4)
   assert el.DIAL_CONFIDENCE == 0.95
+
+
+# ---- 2026-12-02: the wheel energy of a stop is on the true slope, for drives recorded before and after the pitch zero ----
+def _recorded_stop(zero, sensor_zero=0.0162):
+  """A stop from 20 m/s at 1 m/s2 on level road (the sensor reads its usual nose-up), as stretch records."""
+  from openpilot.starpilot.efficiency.ledger import Ledger, Sample
+  ledger, v, t = Ledger(pitch_zero=zero), 20.0, 0.0
+  while v > 0.0:
+    ledger.add(Sample(t=t, speed=v, accel=-1.0, pitch=sensor_zero, mass=el.MASS_KG))
+    v, t = max(v - 1.0 * 0.05, 0.0), t + 0.05
+  return [s.record() for s in ledger.finish()]
+
+
+def test_a_stop_recorded_before_the_pitch_zero_is_judged_like_one_recorded_after():
+  old, new = _recorded_stop(0.0), _recorded_stop(0.0162)
+  assert 'pz' not in old[0] and new[0]['pz'] == pytest.approx(0.0162)
+  # the raw pitch saw a climb helping the car slow: about 46 kJ of regen over the 200 m never made the record
+  assert sum(s['regen_j'] for s in new) - sum(s['regen_j'] for s in old) == pytest.approx(el.MASS_KG * el.G * 0.0162 * 200.0, rel=0.05)
+  fair = el.stop_loss(new, 0.0162)
+  assert el.stop_loss(old, 0.0162)[0] == pytest.approx(fair[0], rel=0.02)     # brought onto today's zero when read
+  as_recorded = (0.5 * el.MASS_KG * 20.0 ** 2 - el.REGEN_ROUND_TRIP * sum(s['regen_j'] for s in old)) / el.WHEEL_J_PER_GAL
+  assert fair[0] < 0.92 * as_recorded                                         # what the old record alone made of it
+  # a record made with the zero in force is taken as it is
+  assert el.wheel_energy(new[0], 0.0162) == (new[0]['prop_j'], new[0]['regen_j'])
+
+
+def test_a_stop_on_a_climb_loses_less_and_on_a_descent_more_than_on_the_level():
+  # 2026-12-02: the height term had the wrong sign, so a stop uphill was costed above the same stop on the level
+  from openpilot.starpilot.efficiency.ledger import Ledger, Sample
+  zero = 0.0162
+
+  def stop_on(grade):
+    ledger, v, t = Ledger(pitch_zero=zero), 20.0, 0.0
+    while v > 0.0:
+      ledger.add(Sample(t=t, speed=v, accel=-1.0, pitch=zero + grade, mass=el.MASS_KG))
+      v, t = max(v - 1.0 * 0.05, 0.0), t + 0.05
+    return el.stop_loss([s.record() for s in ledger.finish()], zero)[0]
+  level, up, down = stop_on(0.0), stop_on(0.035), stop_on(-0.035)     # 2 degrees, about 7 m over the 200 m
+  assert up < level < down
+  # going up, the height keeps what the brakes would have taken and only the regen round trip's loss is saved
+  height_j = el.MASS_KG * el.G * 200.0 * 0.035
+  assert (level - up) * el.WHEEL_J_PER_GAL == pytest.approx((1 - el.REGEN_ROUND_TRIP) * height_j, rel=0.15)

@@ -37,7 +37,7 @@ from typing import NamedTuple
 import numpy as np
 
 from openpilot.starpilot.efficiency.dials import (ACCELERATE_CONTEXTS, DIALS, EXPLOIT, Situation, blocked_by_veto, decode,
-                                                  encode, is_dial_variant, load_state, new_situation, normalized,
+                                                  encode, is_dial_variant, new_situation, normalized, season_state,
                                                   state_doc, step_back, vetoed_values)
 from openpilot.starpilot.efficiency.experiment import (ACCELERATE_ENGINE, ACCELERATE_EV, CATEGORIES, MPH, POOLED,
                                                        POOLED_CONTEXT, TIME_BUDGET_S_PER_H, VETO_LIMIT, load_vetoes,
@@ -221,6 +221,33 @@ def adjusted_gal(stretch: dict) -> float | None:
   return gal - battery   # charge used (soc_d < 0) adds the fuel it stands for
 
 
+def wheel_energy(stretch: dict, zero: float = 0.0) -> tuple[float, float] | None:
+  """(pushed, regen) joules of a stretch on the pitch zero in force now, or None when either is missing.
+
+  The ledger works these out from the pitch. Drives recorded before 2026-12-02 used the raw pitch, later ones the
+  zero stored as the drive began (the record's 'pz'). Where that differs from today's zero, the recorded slope
+  overstated the push the wheels needed by weight x sin(difference) x metres. To first order that much was not pushed;
+  what is left over once the push is used up was braking the record missed, regen in the share the stretch's own
+  braking went to regen. Exact for a stretch that only pushed or only braked inside the regen limits; an estimate
+  for a mixed one. It makes old and new drives comparable; it does not make old ones as good as new."""
+  prop, regen = stretch.get('prop_j'), stretch.get('regen_j')
+  if not isinstance(prop, (int, float)) or not isinstance(regen, (int, float)):
+    return None
+  recorded = stretch.get('pz')
+  recorded = recorded if isinstance(recorded, (int, float)) and not isinstance(recorded, bool) else 0.0
+  shift = MASS_KG * G * math.sin(zero - recorded) * (stretch.get('m') or 0.0)   # joules of push that were never there
+  if shift == 0.0:
+    return prop, regen
+  friction = stretch.get('fric_j')
+  friction = friction if isinstance(friction, (int, float)) and friction > 0 else 0.0
+  regen_share = regen / (regen + friction) if regen + friction > 0 else 1.0
+  if shift > 0:
+    less = min(prop, shift)
+    return prop - less, regen + (shift - less) * regen_share
+  less = min(regen + friction, -shift)   # the other way round: less was braked, and what is left over was pushed
+  return prop + (-shift - less), regen - less * regen_share
+
+
 def stop_loss(stretches: list[dict], zero: float = 0.0, end_speed: bool = False) -> tuple[float, float, float] | None:
   """(gallons lost, metres, seconds) over one stop episode's stretches, or None when an energy figure is missing.
   end_speed: the run does not end stopped, so the speed left at its end is taken off (an approach window)."""
@@ -234,10 +261,13 @@ def stop_loss(stretches: list[dict], zero: float = 0.0, end_speed: bool = False)
     joules -= 0.5 * MASS_KG * v1 ** 2
   metres = seconds = 0.0
   for s in stretches:
-    prop, regen = s.get('prop_j'), s.get('regen_j')
-    if not isinstance(prop, (int, float)) or not isinstance(regen, (int, float)):
+    energy = wheel_energy(s, zero)
+    if energy is None:
       return None
-    joules += prop - REGEN_ROUND_TRIP * regen + MASS_KG * G * climb_m(s, zero)
+    prop, regen = energy
+    # Height gained on the way to the stop is energy kept, not lost (and height given up had to be braked away).
+    # Until 2026-12-02 the sign was the other way: a stop on a climb was costed above the same stop on the level.
+    joules += prop - REGEN_ROUND_TRIP * regen - MASS_KG * G * climb_m(s, zero)
     metres += s.get('m') or 0.0
     seconds += s.get('dur') or 0.0
   return max(joules, 0.0) / WHEEL_J_PER_GAL, metres, seconds
@@ -565,12 +595,12 @@ def judge_dials(data: dict, state: dict[str, Situation], vetoes: dict[str, int],
                 situation_miles_per_hour: dict[str, float] | None = None,
                 budget_min_per_hr: float = TIME_BUDGET_S_PER_H / 60.0) -> tuple[dict[str, Situation], dict[str, dict]]:
   """Move each situation's dials (dials.py): a probe that beats the center becomes it, both sides of a dial losing
-  halves its step. Moves that cost time must fit the budget across every situation's center. Returns the new state
-  and a report per situation."""
+  halves its step, and a second move the same way doubles it again (up to the dial's first step). Moves that cost
+  time must fit the budget across every situation's center. Returns the new state and a report per situation."""
   rng = rng or random.Random(0)
   share = situation_miles_per_hour or {}
   keys = sorted({f'{k[0]}|{k[1]}' for k in data if k[0] in DIALS} | set(state))
-  new = {k: Situation(dict(s.center), dict(s.step), s.cost_min_per_100mi, s.moves) for k, s in state.items()}
+  new = {k: s.copy() for k, s in state.items()}
   used = sum(max(s.cost_min_per_100mi, 0.0) * share.get(k, 0.0) / 100.0 for k, s in new.items())
   report: dict[str, dict] = {}
   pending = []   # (gal per extra minute or inf, key, probe values, saved, extra minutes, gain)
@@ -636,6 +666,7 @@ def judge_dials(data: dict, state: dict[str, Situation], vetoes: dict[str, int],
       sides = {direction for _, dial, direction in sit.probes(category) if dial == d.key}
       if sides and lost.get(d.key, set()) >= sides:
         sit.step[d.key] = max(d.finest, sit.step[d.key] / 2.0)
+        sit.last.pop(d.key, None)   # closing in: the next move starts a new run, it does not stride out
     # settled: every step is at its finest and every probe lost. A probe that is ahead but not yet sure is still
     # being searched (2026-12-01: a launch probe 13.5 % ahead at 90 % read "settled", its step starts at the finest)
     all_lost = all(lost.get(dial, set()) >= {direction} for _, dial, direction in sit.probes(category))
@@ -652,10 +683,19 @@ def judge_dials(data: dict, state: dict[str, Situation], vetoes: dict[str, int],
     sit = new[key]
     target = decode(category, variant)
     for d in DIALS[category]:
-      # a win found inside the step (a setting measured earlier): the search goes on at that finer distance
-      moved = abs(target[d.key] - sit.center[d.key])
-      if 1e-9 < moved < sit.step[d.key] - 1e-9:
-        sit.step[d.key] = max(d.finest, moved)
+      moved = target[d.key] - sit.center[d.key]
+      if abs(moved) <= 1e-9:
+        continue
+      direction = 1 if moved > 0 else -1
+      if abs(moved) < sit.step[d.key] - 1e-9:
+        # a win found inside the step (a setting measured earlier): the search goes on at that finer distance
+        sit.step[d.key] = max(d.finest, abs(moved))
+      elif sit.last.get(d.key) == direction:
+        # the second move in a row the same way: the best setting is further on, so stride out. Until 2026-12-02 a
+        # step only ever shrank, and a dial that had closed in early crept toward a far optimum at its finest step,
+        # each move needing its own miles of evidence. Never past the dial's first step.
+        sit.step[d.key] = min(d.step, sit.step[d.key] * 2.0)
+      sit.last[d.key] = direction
     sit.center = dict(target)
     # never below zero: a windowed start that measured "faster" in traffic must not bank minutes for a later move
     sit.cost_min_per_100mi = max(0.0, sit.cost_min_per_100mi + extra)
@@ -773,7 +813,9 @@ def update(root: Path) -> dict:
   miles_per_hour = situation_miles(drives, season)
   results = judge(data, situation_miles_per_hour=miles_per_hour)
   budget = results.pop('_budget', None)
-  state = load_state(root / 'experiments.json')
+  # the dials of this season (2026-12-02): its own state when it has one, else where the last season ended up, at the
+  # first steps; the other seasons' states are kept in the file for when they come round again
+  state, seasons = season_state(root / 'experiments.json', season)
   dial_report = {}
   if engine(root) == 'dials':
     vetoes, moves = load_vetoes(root / 'vetoes.json'), {}
@@ -795,7 +837,7 @@ def update(root: Path) -> dict:
   for key in [k for k in dial_report if k.split('|')[0] in picked]:
     dial_report[key] = {'status': 'chosen from the measured MPG by speed', 'center': encode(key.split('|')[0], start_values(key.split('|')[0]))}
   doc = {'version': 1, 'winners': {k: r['winner'] for k, r in results.items() if r['winner']}, 'results': results,
-         'corrections': corrections, 'season': season, 'budget': budget, 'dials': state_doc(state),
+         'corrections': corrections, 'season': season, 'budget': budget, 'dials': state_doc(state, season, seasons),
          'dial_results': dial_report, 'testing': testing_plan(drives, season, state, dial_report),
          'speeds': speed_curve.condition_tables(all_drives, corrections, current_season(all_drives),
                                                 speed_curve.current_climate(all_drives),

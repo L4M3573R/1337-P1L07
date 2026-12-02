@@ -41,9 +41,12 @@ class Recorder:
     self.mass, self.drive_id, self.root, self.checkpoint_s = mass, drive_id, root, checkpoint_s
     self.speed_factor = speed_factor   # CarParams.wheelSpeedFactor: the scale this drive's speeds and miles are on
     self.tank_path = tank_path if tank_path is not None else (root / "tank.json" if root is not None else None)
-    self.ledger = Ledger()
+    # the pitch zero the judge last stored, read once as the drive starts (0.0 until there is one): the grade class
+    # and wheel energy of every stretch of this drive are worked out with it, and each stretch record says so ('pz')
+    self.ledger = Ledger(pitch_zero=store.stored_pitch_zero(root))
     self.tank = tank_store.load(self.tank_path)
     self._fill_pending = False  # a fill-up seen before this drive had its id: stamped at the first save
+    self._ended_tank = None     # ...and the tank it ended, kept for the history entry written then
     self.flow: PowerFlow | None = None
     self.last_avg_mpg: float | None = None
     self.fuel_gal: float | None = None
@@ -60,6 +63,11 @@ class Recorder:
     self.experiment: str | None = None  # the fuel experiment in force (plannerd's status, read once a second)
     self._obd_prev: tuple[str, float] | None = None
     self._obd_total_g = 0.0
+    # What the BlueDriver's fuel count did not cover (2026-12-02, ledger.FUEL_COVERAGE_MIN): the time between its live
+    # documents less how far its covered seconds (fuel_s) moved on, as a running total that survives its restarts.
+    self.obd_gap_s: float | None = None
+    self._obd_cover_prev: tuple[str, float, float] | None = None   # session, document time, fuel_s
+    self._obd_gap_total = 0.0
 
   def observe_obd(self, doc: dict | None) -> None:
     """The BlueDriver live document (or None): keeps a fuel counter that never jumps when the logger
@@ -82,12 +90,22 @@ class Recorder:
     grams = doc.get('fuel_g') if doc else None
     if not doc or not doc.get('connected') or not isinstance(grams, (int, float)) or grams < 0:
       self.obd_fuel_gal, self._obd_prev = None, None
+      self.obd_gap_s, self._obd_cover_prev = None, None
       return
     session = str(doc.get('drive'))
     if self._obd_prev is not None and self._obd_prev[0] == session and grams >= self._obd_prev[1]:
       self._obd_total_g += grams - self._obd_prev[1]
     self._obd_prev = (session, float(grams))
     self.obd_fuel_gal = self._obd_total_g / GRAMS_PER_GALLON
+    covered, at = number('fuel_s', 0.0, math.inf), number('t', 0.0, math.inf)
+    if covered is None or at is None:
+      self.obd_gap_s, self._obd_cover_prev = None, None   # an older logger: it does not say what it covered
+      return
+    prev = self._obd_cover_prev
+    if prev is not None and prev[0] == session and covered >= prev[2] and at >= prev[1]:
+      self._obd_gap_total += (at - prev[1]) - (covered - prev[2])
+    self._obd_cover_prev = (session, at, covered)
+    self.obd_gap_s = self._obd_gap_total
 
   def observe_can(self, flow: PowerFlow | None, cluster: Cluster | None) -> None:
     if flow is not None:
@@ -100,14 +118,23 @@ class Recorder:
       self.fuel_gal = self.tank.gallons_used(cluster.avg_mpg)
 
   def _filled(self, before) -> None:
-    """A fill-up: keep the tank that ended ("comma vs you" per tank), and start the new one at this drive."""
-    try:
-      from openpilot.starpilot.efficiency.compare import record_finished_tank
-      record_finished_tank(self.root, before)
-    except Exception as e:   # the history is a nicety; it must never cost the drive's ledger
-      log_error('efficiency', e, where='tank history')
+    """A fill-up: keep the tank that ended ("comma vs you" per tank), and start the new one at this drive. The fill is
+    seen about 15 s into the drive, before the drive has its id and before the clock can be trusted, so until
+    2026-12-02 the history entry was stamped with whatever the clock read and did not say which drive the fill was
+    seen in. It is now written once the drive is named (the first save), with that id."""
     self.tank.fill_drive = self.drive_id
     self._fill_pending = self.drive_id is None
+    if self._fill_pending:
+      self._ended_tank = before
+    else:
+      self._record_ended_tank(before)
+
+  def _record_ended_tank(self, before) -> None:
+    try:
+      from openpilot.starpilot.efficiency.compare import record_finished_tank
+      record_finished_tank(self.root, before, filled_drive=self.drive_id)
+    except Exception as e:   # the history is a nicety; it must never cost the drive's ledger
+      log_error('efficiency', e, where='tank history')
 
   def observe_gps(self, gps) -> None:
     ok = (gps is not None and gps.hasFix and 0.0 < gps.horizontalAccuracy <= GPS_MAX_ACCURACY_M and
@@ -130,7 +157,7 @@ class Recorder:
     self.last_t = t
     self.ledger.add(make_sample(t, self.mass, car_state, car_control, radar_state, selfdrive_state, device_motion,
                                 fuel_gal=self.fuel_gal, power_flow=self.flow, pulse_glide=pulse_glide,
-                                obd_fuel_gal=self.obd_fuel_gal, soc=self.soc, **self.tags()))
+                                obd_fuel_gal=self.obd_fuel_gal, soc=self.soc, obd_gap_s=self.obd_gap_s, **self.tags()))
 
   def save(self) -> None:
     try:
@@ -140,6 +167,9 @@ class Recorder:
         self.drive_id = drive_id()
       if self._fill_pending:
         self.tank.fill_drive, self._fill_pending = self.drive_id, False
+        ended, self._ended_tank = self._ended_tank, None
+        if ended is not None:
+          self._record_ended_tank(ended)   # before this drive's own file exists: it belongs to the new tank
       if self.ledger.stretches:
         store.save_drive(self.drive_id, list(self.ledger.stretches), self.root, self.ledger.flow_hist, self.speed_factor)
       tank_store.save(self.tank, self.tank_path)

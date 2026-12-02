@@ -101,7 +101,7 @@ def mpg_line(name: str, t: Totals) -> str:
   return f"{name:34s} {t.distance / 1609.344:6.1f} mi  {shown}  {flow}"
 
 
-def real_fuel_section(by_context: dict) -> list[str]:
+def real_fuel_section(by_context: dict, drives: list | None = None) -> list[str]:
   """Real MPG (dash fuel) by control mode and, for cruise modes, by speed band."""
   out = ["", "Real fuel (dash average since the fill-up):"]
   modes = sorted({k[4] for k in by_context})
@@ -123,7 +123,7 @@ def real_fuel_section(by_context: dict) -> list[str]:
                       + (f"  -> {adjusted:5.1f} mpg battery-adjusted" if adjusted else ""))
   if measured:
     out += ["", "Measured fuel (BlueDriver fuel flow; battery-adjusted pays back the hybrid battery change):"] + measured
-  out += comparison_section(by_context)
+  out += comparison_section(by_context, drives)
   for band in sorted({k[0] for k in by_context}):
     parts = []
     for mode in ("pulse-glide", "chill", "experimental", "driver"):
@@ -138,15 +138,19 @@ def real_fuel_section(by_context: dict) -> list[str]:
   return out
 
 
-def comparison_section(by_context: dict) -> list[str]:
-  """The comma's driving against yours, in battery-adjusted measured fuel, on matching contexts only."""
-  from openpilot.starpilot.efficiency.compare import COMMA_MODES, compare
+def comparison_section(by_context: dict, drives: list | None = None) -> list[str]:
+  """The comma's driving against yours, in battery-adjusted measured fuel, on matching contexts only. drives: the
+  stored drives behind by_context (store.load_drives), when there are any: the saving then comes with its 90 % range
+  by drive (compare.saving_range). A report made straight from logs is one ledger with no drives to resample."""
+  from openpilot.starpilot.efficiency.compare import COMMA_MODES, compare, compare_drives
   rows = []
   for label, modes in (("all comma driving", COMMA_MODES), ("chill", ("chill",)), ("experimental", ("experimental",)),
                        ("pulse-glide", ("pulse-glide",))):
-    c = compare(by_context, modes)
+    c = compare(by_context, modes) if drives is None else compare_drives(drives, modes)
     if c.matched_miles > 0:
       verdict = f"comma {c.comma_saving:+.1%} fuel saved" if c.ready else "not enough matched miles yet"
+      if c.ready and c.saving_range is not None:
+        verdict += f" (90% of resampled drives: {c.saving_range[0]:+.1%} to {c.saving_range[1]:+.1%})"
       rows.append(f"  {label:20s} {c.matched_miles:6.1f} matched mi in {c.contexts:2d} contexts  {verdict}")
   return ["", "Comma vs you (measured fuel, same kinds of driving only):"] + rows if rows else []
 
@@ -205,8 +209,9 @@ def stored_report(root: Path | None = None, min_km: float = 1.0) -> str:
   ranked = sorted(((k, v) for k, v in contexts.items() if v.distance >= min_km * 1000),
                   key=lambda kv: -(kv[1].excess + kv[1].friction) / kv[1].distance)
   out += [line("  " + " / ".join(k.split(KEY_SEPARATOR)), v) for k, v in ranked[:12]]
-  from openpilot.starpilot.efficiency.store import load_flow
-  out += real_fuel_section({tuple(k.split(KEY_SEPARATOR)): v for k, v in contexts.items()}) + ev_cutoff_section(load_flow(root))
+  from openpilot.starpilot.efficiency.store import load_drives, load_flow
+  out += (real_fuel_section({tuple(k.split(KEY_SEPARATOR)): v for k, v in contexts.items()}, load_drives(root))
+          + ev_cutoff_section(load_flow(root)))
   return "\n".join(out)
 
 
