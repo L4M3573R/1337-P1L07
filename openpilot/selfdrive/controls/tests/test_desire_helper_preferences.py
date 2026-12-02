@@ -151,6 +151,54 @@ if __name__ == "__main__":
   unittest.main()
 
 
+class AlertLabelTests(unittest.TestCase):
+  """2026-12-01: one model frame without lane evidence flashed "Automatic Change Unavailable" for 50 ms, twice."""
+
+  def _waiting(self):
+    helper = DesireHelper(LaneChangePolicy(True, 0.0, True, True, 1.0, 3.0))
+    left = car(leftBlinker=True)
+    helper.update(left, True, 1.0, auto_evidence=True, engaged=True)
+    helper.update(left, True, 1.0, auto_evidence=True, engaged=True)
+    self.assertEqual((helper.lane_change_state, helper.auto_status), (log.LaneChangeState.preLaneChange, "waitingForDelay"))
+    return helper, left
+
+  def test_one_missed_frame_keeps_the_pending_label_but_restarts_the_countdown(self):
+    helper, left = self._waiting()
+    for _ in range(8):
+      helper.update(left, True, 1.0, auto_evidence=True, engaged=True)
+    self.assertGreater(helper.pre_lane_change_timer, 0.3)
+    helper.update(left, True, 1.0, auto_evidence=False, engaged=True)
+    self.assertEqual(helper.auto_status, "waitingForDelay")
+    self.assertEqual(helper.pre_lane_change_timer, 0.0)
+    helper.update(left, True, 1.0, auto_evidence=True, engaged=True)
+    self.assertEqual(helper.auto_status, "waitingForDelay")
+    self.assertEqual(helper.lane_change_state, log.LaneChangeState.preLaneChange)
+
+  def test_evidence_gone_for_longer_shows_unavailable(self):
+    helper, left = self._waiting()
+    seen = []
+    for _ in range(8):
+      helper.update(left, True, 1.0, auto_evidence=False, engaged=True)
+      seen.append(helper.auto_status)
+    self.assertEqual(seen[:5], ["waitingForDelay"] * 5)
+    self.assertEqual(seen[-1], "laneUnavailable")
+    self.assertEqual(seen, sorted(seen, reverse=True))  # it flips once
+    helper.update(left, True, 1.0, auto_evidence=True, engaged=True)
+    self.assertEqual(helper.auto_status, "waitingForDelay")
+
+  def test_never_seen_shows_unavailable_at_once_also_on_the_next_blinker(self):
+    helper = DesireHelper(LaneChangePolicy(True, 0.0, True, True, 1.0, 3.0))
+    left = car(leftBlinker=True)
+    helper.update(left, True, 1.0, auto_evidence=False, engaged=True)
+    helper.update(left, True, 1.0, auto_evidence=False, engaged=True)
+    self.assertEqual(helper.auto_status, "laneUnavailable")
+    helper, left = self._waiting()
+    helper.update(car(), True, 1.0, auto_evidence=True, engaged=True)
+    helper.update(left, True, 1.0, auto_evidence=False, engaged=True)
+    helper.update(left, True, 1.0, auto_evidence=False, engaged=True)
+    self.assertEqual((helper.lane_change_state, helper.auto_status), (log.LaneChangeState.preLaneChange, "laneUnavailable"))
+
+
 class NoLaneTests(unittest.TestCase):
   def test_steering_toward_a_side_with_no_lane_starts_no_lane_change(self):
     # 2026-11-15: blinker on for a merge, hands steering through a right-hand ramp curve, no lane on the right

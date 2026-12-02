@@ -9,6 +9,10 @@ LaneChangeDirection = log.LaneChangeDirection
 LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 0.5
+# The alert only: lane evidence missing for a single model frame flipped "Automatic Lane Change Pending" to
+# "Automatic Change Unavailable" for 50 ms, twice in one second (2026-12-01). The label now changes only once the
+# evidence has been gone this long; the countdown itself still restarts on every missed frame.
+AUTO_UNAVAILABLE_AFTER_S = 0.3
 
 class DesireHelper:
   def __init__(self, policy: LaneChangePolicy | None = None):
@@ -23,6 +27,8 @@ class DesireHelper:
     self.auto_signal_blocked = False
     self.last_signal_direction = LaneChangeDirection.none
     self.auto_status = "manualRequired"
+    self.auto_seen = False  # this wait has had lane evidence
+    self.auto_missing_s = 0.0  # how long it has been gone since
 
   @staticmethod
   def get_lane_change_direction(CS):
@@ -94,7 +100,12 @@ class DesireHelper:
         elif blindspot_detected:
           self.auto_status = "blindspotBlocked"
         elif self.policy.auto_lane_change and engaged:
-          self.auto_status = "waitingForDelay" if auto_evidence and not self.auto_signal_blocked else "laneUnavailable"
+          if auto_evidence and not self.auto_signal_blocked:
+            self.auto_seen, self.auto_missing_s = True, 0.0
+          else:
+            self.auto_missing_s += DT_MDL
+          pending = self.auto_seen and self.auto_missing_s < AUTO_UNAVAILABLE_AFTER_S and not self.auto_signal_blocked
+          self.auto_status = "waitingForDelay" if pending else "laneUnavailable"
 
         if not one_blinker or below_lane_change_speed:
           self.lane_change_state = LaneChangeState.off
@@ -123,6 +134,8 @@ class DesireHelper:
             self.lane_change_state = LaneChangeState.off
             self.lane_change_direction = LaneChangeDirection.none
 
+    if self.lane_change_state != LaneChangeState.preLaneChange:
+      self.auto_seen, self.auto_missing_s = False, 0.0
     self.prev_one_blinker = one_blinker and lateral_active
 
     self.desire = log.Desire.none
