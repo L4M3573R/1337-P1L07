@@ -32,6 +32,8 @@ from pathlib import Path
 from openpilot.common.constants import CV
 
 CUTOFF_MPS = 20 * CV.MPH_TO_MS
+FAST_TURN_MAX_MPS = 30 * CV.MPH_TO_MS   # turns are taken up to about here; above it a blinker is a lane change or an exit
+FAST_TURN_REASON = 'above turn speed, at the mapped road'
 ABORT_MARGIN_MPS = 3.0  # a turn in progress ends if the car speeds up this far past the cutoff
 TURN_DONE_DEG = 70.0
 LOOKUP_PERIOD_S = 0.3
@@ -276,6 +278,14 @@ class BlinkerTurn:
         return Decision(False, 'too fast for a turn')
       return Decision(True, 'turning')
     if v_ego >= CUTOFF_MPS:
+      # Above the cutoff a blinker is no turn to the car. For the scorecard only: say when the map would have started
+      # one here (a mapped road on that side within the usual trigger distance, up to FAST_TURN_MAX_MPS), so the
+      # turns taken at 20-30 mph can be counted before anyone builds a turn mode for them. No distance is passed on:
+      # nothing slows or steers for it.
+      if (v_ego < FAST_TURN_MAX_MPS and self.map_done is None and lookup is not None and lookup.road is not None and
+          self.signal_m + lookup.road.distance_m <= SIGNAL_AHEAD_M and
+          lookup.road.distance_m - max(0.0, v_ego * (t - lookup.t)) <= trigger_distance(v_ego)):
+        return Decision(False, FAST_TURN_REASON)
       return Decision(False, 'above turn speed')
     if (self.map_done is None and heading is not None and self.blink_heading is not None and
         abs((heading - self.blink_heading + 180.0) % 360.0 - 180.0) >= TURN_DONE_DEG):

@@ -80,7 +80,7 @@ def test_blinker_off_speeding_up_or_switching_sides_ends_it():
   assert not turn.update(0.3, 'left', bt.CUTOFF_MPS + bt.ABORT_MARGIN_MPS + 1, 0.0, None, nudged=False).turning
   turn.update(0.4, 'left', V, 0.0, None, nudged=True)
   assert not turn.update(0.5, 'right', V, 0.0, None, nudged=False).turning
-  assert bt.BlinkerTurn().update(0.0, 'left', bt.CUTOFF_MPS + 0.1, 0.0, lookup(0.0, 5.0), nudged=False).reason == 'above turn speed'
+  assert bt.BlinkerTurn().update(0.0, 'left', bt.CUTOFF_MPS + 0.1, 0.0, lookup(0.0, 5.0), nudged=False).reason == bt.FAST_TURN_REASON   # it never turns there; the reason says the map saw the road
 
 
 @pytest.mark.parametrize('side, pressed, torque, expected', [
@@ -366,3 +366,19 @@ def test_automatic_turns_off_steers_no_turn_but_the_shadow_log_still_runs(monkey
   owner = TurnIntent(params, cp)
   assert select(owner, sm) == log.Desire.none and owner.blocked_by == 'automatic turns off'
   assert turn_decision(owner, log.Desire.none)['timed'] == 'map: looking up the road, waiting for a nudge'
+
+
+def test_above_the_cutoff_it_only_says_where_the_map_would_have_turned():
+  # 2026-12-02: for the scorecard. Nothing turns and no distance is passed on (the turn speed must not slow for it).
+  from openpilot.starpilot.navigation.blinker_turns import FAST_TURN_REASON, BlinkerTurn, Lookup
+  from openpilot.starpilot.navigation.side_road import SideRoad
+  v = 11.0                                          # 25 mph
+  turn = BlinkerTurn()
+  far = turn.update(10.0, 'left', v, 70.0, Lookup(10.0, 'left', SideRoad(120.0, 90.0, 'street'), True), False)
+  assert (far.turning, far.reason, far.distance_m) == (False, 'above turn speed', None)
+  near = turn.update(10.05, 'left', v, 70.0, Lookup(10.05, 'left', SideRoad(30.0, 90.0, 'street'), True), False)
+  assert (near.turning, near.reason, near.distance_m) == (False, FAST_TURN_REASON, None)
+  fast = BlinkerTurn().update(10.0, 'left', 16.0, 70.0, Lookup(10.0, 'left', SideRoad(30.0, 90.0, 'street'), True), False)
+  assert fast.reason == 'above turn speed'          # 36 mph: an exit or a lane change, not a turn
+  none = BlinkerTurn().update(10.0, 'left', v, 70.0, Lookup(10.0, 'left', None, True), False)
+  assert none.reason == 'above turn speed'
