@@ -20,7 +20,7 @@ from pathlib import Path
 from openpilot.starpilot.diagnostics.features import EVENT, ChangeLog, log_error
 from openpilot.starpilot.efficiency import store, tank as tank_store
 from openpilot.starpilot.efficiency.experiment import BUDGET_FILE, read_budget_totals, read_tag
-from openpilot.starpilot.efficiency.car_signals import CABIN_ADDR, CLIMATE_ADDR, MDPS11_ADDR, MODE_ADDR, CarSignals
+from openpilot.starpilot.efficiency.car_signals import CABIN_ADDR, CLIMATE_ADDR, MDPS11_ADDR, MODE_ADDR, NAVI_ADDR, CarSignals, RoadPublisher
 from openpilot.starpilot.efficiency.hybrid import Cluster, EnginePublisher, PowerFlow, scan
 from openpilot.starpilot.efficiency.ledger import Ledger, make_sample
 from openpilot.starpilot.obd.bluedriver import GRAMS_PER_GALLON
@@ -30,7 +30,7 @@ GPS_MAX_ACCURACY_M = 25.0
 CHECKPOINT_S = 60.0
 OBD_READ_S = 1.0
 ENGINE_ON_RPM = 50.0  # the BlueDriver's rpm at or above this is the engine running; 0 is electric
-SIGNAL_ADDRS = (MODE_ADDR, MDPS11_ADDR, CLIMATE_ADDR, CABIN_ADDR)  # short announcements and 1 Hz frames a single batch can miss
+SIGNAL_ADDRS = (MODE_ADDR, MDPS11_ADDR, CLIMATE_ADDR, CABIN_ADDR, NAVI_ADDR)  # short announcements and 1 Hz frames a single batch can miss
 METERS_PER_MILE = 1609.344
 ANNOUNCE_AFTER_S = 10.0   # the start event waits until the trace daemon (started alongside) is listening
 
@@ -297,6 +297,7 @@ def main() -> None:
 
 
 ENGINE_PUBLISHER = EnginePublisher()
+ROAD_PUBLISHER = RoadPublisher()
 
 
 def step(sm, can_sock, recorder: Recorder, messaging) -> None:
@@ -314,6 +315,8 @@ def step(sm, can_sock, recorder: Recorder, messaging) -> None:
       recorder.signals.update(frames)
     else:
       recorder.signals.update([(c.address, bytes(c.dat), c.src) for c in event.can if c.address in SIGNAL_ADDRS])
+  if raws:
+    ROAD_PUBLISHER.publish(recorder.signals, time.monotonic())   # the car map's highway verdict for the stop detectors
   if sm.updated['gpsLocationExternal']:
     recorder.observe_gps(sm['gpsLocationExternal'])
   if sm.seen['carState']:

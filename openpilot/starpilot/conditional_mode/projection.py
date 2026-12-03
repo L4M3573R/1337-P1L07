@@ -25,6 +25,7 @@ from openpilot.starpilot.conditional_mode.slower_lead import SlowerLeadDetector,
 from openpilot.starpilot.conditional_mode.stop import (FORD_STOP_NAMES, StopFrame, StopLead, StopLightDetector, StopObservation,
                                                        model_plan_fields)
 from openpilot.starpilot.conditional_mode.turn_scene import committed_turn_scene
+from openpilot.starpilot.efficiency.car_signals import CarHighway
 from openpilot.starpilot.model_geometry import (
   STANDSTILL_MODEL_PREFIX_NOISE_M as STANDSTILL_MODEL_PREFIX_NOISE_M, STANDSTILL_SPEED_NOISE_MPS, normalized_origin,
   standstill_clear_horizon as _standstill_clear_horizon, standstill_release_speed,
@@ -316,6 +317,7 @@ class SceneProjector:
     self.curve_detector = CurveDetector()
     self.lead_detector = LeadDetector()
     self.stop_detector = StopLightDetector()
+    self.car_highway = CarHighway()
     # Display-only state must survive AOL without warming the control detector.
     self.perception_stop_detector = StopLightDetector()
     self.slower_lead_detector = SlowerLeadDetector()
@@ -677,6 +679,7 @@ class SceneProjector:
         (structs.CarControl.Actuators.LongControlState.starting, structs.CarControl.Actuators.LongControlState.pid)),
       standstill_path_extent_m=(_standstill_path_extent(model) if model_transport_current and car_valid and
                                 _field(car, 'standstill') is True else None),
+      car_highway=self.car_highway(now_mono_ns / 1e9),
     )
     if repeated_model:
       self.stop_detector.commit_clear_since_s = None

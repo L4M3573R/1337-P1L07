@@ -45,6 +45,17 @@ DWELL_NS = 500_000_000     # the opening must last this long before we move
 FOLLOW_MAX_LEAD_MPS = 3.0  # 6.7 mph
 FOLLOW_HEADWAY_S = 1.0
 FOLLOW_MAX_M = 5.0
+# A lead that has shown it is part of a queue is followed further (2026-12-03). Bookmarked 17:22:22 and 17:25:08 (drive
+# 00000112 seg 22 and 25): stopped behind the car ahead, it crept off at 3-6 mph and on for 14 and 22 m; we went our
+# 5 m with it, stopped, and sat 14-15 m back until the driver pressed the gas ("didn't move for the car that crept
+# up"). Both times the lead had already slowed down again in the middle of a creep, which the first car at a red line
+# rolling on over it does not do: it slows and creeps because there is a car in front of it. Once the lead has slowed
+# by SLOWING_MPS from a creep of at least CREEP_MPS, it is a queue car for the rest of this stop: followed up to
+# QUEUE_FOLLOW_MAX_M from where it last stood, and rolled up behind a rest up to QUEUE_HOP_MAX_M away.
+CREEP_MPS = 0.8            # 1.8 mph: a real creep, not a lead settling
+SLOWING_MPS = 0.4          # 0.9 mph slower than the fastest of its creep
+QUEUE_FOLLOW_MAX_M = 25.0
+QUEUE_HOP_MAX_M = 25.0
 MAX_GAP_NS = 150_000_000   # samples further apart than this start over
 
 
@@ -76,6 +87,8 @@ class QueueCreep:
     self.rest_m = None         # meters from us to where the lead last stood
     self.advanced_m = 0.0      # how far we have rolled since it last stood
     self.refused = False       # the lead jumped too far: not followed until this stop ends
+    self.lead_peak = 0.0       # the lead's fastest since it last stood
+    self.queue = False         # the lead slowed down again in a creep: a queue car, for the rest of this stop
     self.reason = 'idle'
 
   def _stop(self, reason, *, forget=False):
@@ -83,6 +96,7 @@ class QueueCreep:
     self.since_ns = 0
     if forget:
       self.rest_m, self.refused, self.advanced_m = None, False, 0.0
+      self.lead_peak, self.queue = 0.0, False
     self.reason = reason
     return None
 
@@ -114,8 +128,16 @@ class QueueCreep:
       self.rest_m -= step          # we moved toward it
       self.advanced_m += step
     resting = abs(f.lead_mps) < REST_MPS
+    if resting:
+      self.lead_peak = 0.0
+    else:
+      self.lead_peak = max(self.lead_peak, f.lead_mps)
+      if self.lead_peak >= CREEP_MPS and self.lead_peak - f.lead_mps >= SLOWING_MPS:
+        self.queue = True
+    hop_max = QUEUE_HOP_MAX_M if self.queue else HOP_MAX_M
+    lead_max = max(MAX_LEAD_M, QUEUE_HOP_MAX_M + f.stand_gap_m) if self.queue else MAX_LEAD_M
     if resting:                                      # the lead stands: this is where it rests now
-      if f.lead_m > MAX_LEAD_M or (self.rest_m is not None and f.lead_m - self.rest_m > HOP_MAX_M):
+      if f.lead_m > lead_max or (self.rest_m is not None and f.lead_m - self.rest_m > hop_max):
         self.refused = True
       elif not self.refused:
         self.rest_m, self.advanced_m = f.lead_m, 0.0
@@ -124,10 +146,12 @@ class QueueCreep:
     if self.rest_m is None:
       return self._stop('lead has not stood yet')
     over = min(self.rest_m, f.lead_m) - f.stand_gap_m          # up to where it last stood
-    if not resting and f.lead_mps <= FOLLOW_MAX_LEAD_MPS and f.lead_m <= MAX_LEAD_M:
-      # it creeps on: go with it, a little further back than behind a standing car, and only so far
+    if not resting and f.lead_mps <= FOLLOW_MAX_LEAD_MPS and f.lead_m <= lead_max:
+      # it creeps on: go with it, a little further back than behind a standing car, and only so far (further
+      # behind a car that has shown it is in a queue)
       room = f.lead_m - f.stand_gap_m - FOLLOW_HEADWAY_S * f.lead_mps
-      over = max(over, min(room, FOLLOW_MAX_M - self.advanced_m))
+      limit = QUEUE_FOLLOW_MAX_M if self.queue else FOLLOW_MAX_M
+      over = max(over, min(room, limit - self.advanced_m))
     if not self.active:
       if not f.standstill or over < START_OVER_M:
         return self._stop('at the standing gap' if f.standstill else 'moving')
@@ -139,7 +163,7 @@ class QueueCreep:
       self.active = True
     if over <= DONE_OVER_M:
       return self._stop('arrived')
-    self.reason = 'rolling up' if resting else 'following the creeping lead'
+    self.reason = 'rolling up' if resting else 'following the queue' if self.queue else 'following the creeping lead'
     target = min(MAX_SPEED_MPS, GAIN * over)
     return max(DECEL_MAX, min(ACCEL_MAX, target - f.v_ego))
 

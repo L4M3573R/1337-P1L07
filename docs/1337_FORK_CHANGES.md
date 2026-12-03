@@ -84,6 +84,19 @@ Each entry: what it does, where it lives, the commits, and what must survive a m
   The glide never drops more than 5 mph under the set speed (2026-11-15): the L4 band is 3 or 5 mph (5 or 8 km/h,
   `PG_DELTAS_*`, `set_pg_delta` rejects more) and `coast.py` clamps any stored band to `MAX_BAND_MPS`.
 - **CEM stops** (`dac4e3ce32`, `1102863c55`): `starpilot/conditional_mode/stop_release.py`, `stop.py`.
+  No light on the highway (2026-12-03, drive 00000112 bookmarks 1-4): in a stop-and-go highway jam both stop
+  detectors (CEM in `projection.py`, Force Stop in `force_stop_runtime.py`) read the model's stop behind the crawling
+  car as a red light and held the car while the queue crept away (the Elantra's own leading-vehicle-departure chime
+  kept sounding). efficiencyd now publishes the car map's verdict (Navi_HU 0x544: code 1 with a 50+ limit,
+  `car_signals.is_highway`) to `/dev/shm/starpilot_car_road.json`; with a fresh "highway" `StopFrame.car_highway` the
+  detector infers no light and drops a committed one (Force Stop and stop signs unchanged; ramps, code 2, unchanged).
+  Over 500 recorded segments every "light" stop on such a road (4) was a jam. Tests: `test_car_highway.py`.
+  Crawl release (bookmark 5, a code-2 road): the car we stopped behind pulling away clears a light hold while we
+  still crawl (<= 1.5 m/s, lead >= 1 m/s faster, model asking >= 0.3 m/s2), not only from a full stop
+  (`LEAD_LAUNCH_CREEP_MPS`, `_lead_launch(creeping_ok)`).
+- **Queue creep follows a moving queue** (2026-12-03): `starpilot/longitudinal/queue_creep.py`. A lead that was
+  moving (>= 0.8 m/s) and slowed marks the stop as a queue: the creep then follows up to 25 m (not 5 m) and hops a
+  gap up to 25 m. Recordings of bookmarks 00000112/22 and /25 in `longitudinal/tests/data/`.
 - **Stop-line finder, shadow only** (2026-11-15): `starpilot/stop_line/`. A small model of our own (MobileNetV3-small,
   one narrow-road frame in; stop-ahead probability, distance up to 120 m and its uncertainty out) that says where to
   stop at a light or sign even when the line is worn away, next to the driving model. `stop_lined` (onroad,

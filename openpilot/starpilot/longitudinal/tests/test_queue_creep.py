@@ -227,3 +227,53 @@ def test_a_lead_that_drives_off_is_not_followed():
   # from the line on green (or through a red light): faster than a creep within two seconds
   trace, creep = simulate(lambda t: (GAP + 0.75 * max(t - 2.0, 0.0) ** 2, 1.5 * max(t - 2.0, 0.0)), 12)
   assert trace[-1][4] < 2.0 and trace[-1][2] == 0.0      # at most the first meter or two of its creep, then we hold
+
+
+def test_the_bookmarked_queue_cars_of_2026_12_03_are_followed_all_the_way():
+  # 17:22:22 and 17:25:08 (drive 00000112 seg 22 and 25): the car ahead crept off at 3-6 mph for 14 and 22 m, slowing
+  # down again on the way; we went 5 m with it and sat 14-15 m back until the driver pressed the gas ("didn't move
+  # for the car that crept up")
+  from openpilot.starpilot.longitudinal.queue_creep import FOLLOW_MAX_M
+  for name in ('queue_creep_00000112_22.json', 'queue_creep_00000112_25.json'):
+    recording, seconds = recorded(name)
+    end_x = recording(seconds)[0]
+    def lead(t):   # the recording ends at the bookmark, the lead still creeping: then it stands where it got to
+      return recording(t) if t < seconds else (end_x, 0.0, 0.0)
+    trace, creep = simulate(lead, seconds + 20.0)
+    assert creep.queue, name
+    at_bookmark = next(row for row in trace if row[0] >= seconds - STEP)
+    assert at_bookmark[2] > 1.0, (name, at_bookmark)                             # still going with it, not standing
+    moved, gap = trace[-1][4], trace[-1][1]
+    assert moved > FOLLOW_MAX_M + 8.0 and gap <= GAP + DONE_OVER_M + 0.05, (name, moved, gap)   # up behind it, not 14 m back
+    assert max(v for _, _, v, *_ in trace) <= MAX_SPEED_MPS + 1e-6
+    assert min(g for _, g, *_ in trace) >= GAP - 0.2, name                       # never nearer than the standing gap
+
+
+def test_a_creep_that_never_slows_is_still_only_followed_five_meters():
+  # the first car at a red line rolling on over it creeps at an even pace: that is not a queue
+  from openpilot.starpilot.longitudinal.queue_creep import FOLLOW_MAX_M
+  trace, creep = simulate(lambda t: (GAP + 2.0 * max(t - 2.0, 0.0), 2.0 if t >= 2.0 else 0.0), 15)
+  assert not creep.queue and trace[-1][4] <= FOLLOW_MAX_M + 0.3
+
+
+def test_a_queue_car_that_slowed_and_stands_again_far_ahead_is_rolled_up_behind():
+  from openpilot.starpilot.longitudinal.queue_creep import QUEUE_HOP_MAX_M
+  def lead(t):   # creeps off at 2.5 m/s, slows to 1 m/s, stands 18 m on: one hop too far before, a queue now
+    if t < 2.0:
+      return GAP, 0.0
+    if t < 6.0:
+      return GAP + 2.5 * (t - 2.0), 2.5
+    moved = min(10.0 + 1.0 * (t - 6.0), 18.0)
+    return GAP + moved, 1.0 if moved < 18.0 else 0.0
+  assert 18.0 > 12.0 and 18.0 <= QUEUE_HOP_MAX_M
+  trace, creep = simulate(lead, 45)
+  assert creep.queue and not creep.refused and trace[-1][4] > 17.0
+  assert GAP - 0.2 <= trace[-1][1] <= GAP + DONE_OVER_M + 0.05
+
+
+def test_the_queue_mark_lasts_only_for_this_stop():
+  creep = QueueCreep()
+  creep.queue = True
+  creep.update(frame(0, hold=False))
+  assert not creep.queue
+

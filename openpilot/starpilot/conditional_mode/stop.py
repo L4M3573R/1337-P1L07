@@ -36,6 +36,11 @@ NEAR_STOP_PLAN_MPS = 3.0 * 0.44704
 LEAD_LAUNCH_MIN_MPS = 0.5
 LEAD_LAUNCH_MIN_ACCEL = 0.3
 LEAD_LAUNCH_MAX_M = 25.0  # the car we stopped behind; a car far ahead (through on yellow) says nothing about the light
+# 1337 (2026-12-03, drive 00000112 bookmark 5): in stop-and-go the car is often still crawling when the car it stopped
+# behind pulls away (0.3-0.8 m/s against 2.4-2.8 m/s, model asking +0.5 m/s2); the stop-only test kept the phantom
+# light held until the driver pressed the gas. A crawl this slow counts as stopped while the lead leaves us this fast.
+LEAD_LAUNCH_CREEP_MPS = 1.5
+LEAD_LAUNCH_PULL_MPS = 1.0
 # The launching lead must be the car that was seen stopped ahead: followed frame to frame by its distance, forgotten
 # after a second out of sight. A car that turns into the lane from the cross street was never stopped ahead.
 OWN_LEAD_MAX_JUMP_M = 2.0
@@ -85,6 +90,7 @@ class StopFrame:
   longitudinal_launch_active: bool = False
   model_min_speed_mps: float | None = None  # lowest speed of the model's plan; None keeps the old behaviour
   model_desired_accel: float | None = None
+  car_highway: bool | None = None  # the car's map says highway (efficiency/car_signals.is_highway); None = unknown
 
 
 def model_plan_fields(model) -> dict:
@@ -114,10 +120,15 @@ def _plans_stop(frame: StopFrame) -> bool:
   return low <= NEAR_STOP_PLAN_MPS or frame.model_should_stop is True
 
 
-def _lead_launch(frame: StopFrame) -> bool:
-  """Stopped behind a radar lead that is pulling away while the model asks to go and does not say stop."""
+def _lead_launch(frame: StopFrame, creeping_ok: bool = False) -> bool:
+  """Stopped behind a radar lead that is pulling away while the model asks to go and does not say stop. With
+  `creeping_ok` (we already stopped at this stop) a crawl counts as stopped if the lead leaves us clearly faster."""
   lead, accel = frame.lead, frame.model_desired_accel
-  return bool(frame.standstill is True and frame.pedal_override is False and frame.forcing_stop is False and
+  speed = frame.speed_mps
+  creeping = bool(creeping_ok and frame.standstill is False and speed is not None and math.isfinite(speed) and
+                  0.0 <= speed <= LEAD_LAUNCH_CREEP_MPS and lead is not None and lead.speed_mps is not None and
+                  math.isfinite(lead.speed_mps) and lead.speed_mps >= speed + LEAD_LAUNCH_PULL_MPS)
+  return bool((frame.standstill is True or creeping) and frame.pedal_override is False and frame.forcing_stop is False and
               frame.model_should_stop is False and accel is not None and math.isfinite(accel) and
               accel >= LEAD_LAUNCH_MIN_ACCEL and lead is not None and lead.present is True and lead.radar is True and
               lead.speed_mps is not None and math.isfinite(lead.speed_mps) and lead.speed_mps >= LEAD_LAUNCH_MIN_MPS and
@@ -357,12 +368,23 @@ class StopLightDetector:
     if frame.pedal_override is True:
       self.reset()
       return StopObservation(False, False, None, False)
-    self.lead_launching = self._own_lead(frame) and _lead_launch(frame)
-    if self.lead_launching and not frame.stationary_launch_clear:
+    self.lead_launching = self._own_lead(frame) and _lead_launch(frame, creeping_ok=self.standstill_committed)
+    if self.lead_launching and frame.standstill is True and not frame.stationary_launch_clear:
       frame = replace(frame, stationary_launch_clear=True)
     dt = model_tick - self.last_model_tick_mono_s if self.last_model_tick_mono_s is not None else DT_MDL
     self.last_observed_mono_s = observed
     self.last_model_tick_mono_s = model_tick
+    if frame.car_highway is True and not forcing_stop and not frame.stop_sign_confirmed:
+      # 1337 (2026-12-03): the car's map says highway (code 1, 50+ limit; see car_signals.py). There is no light to
+      # infer: a stop there is the traffic ahead, which the lead follower owns. A committed stop is dropped too, so the
+      # comma creeps with the queue instead of holding for a light that is not there. Force Stop and signs still work.
+      self._reset_light()
+      self.committed = self.standstill_committed = False
+      self.commit_clear_since_s = None
+      self.released_standstill_light = False
+      self.standstill_model_stopped = False
+      hold, reason = self._standstill(frame, False)
+      return StopObservation(False, hold, reason, False)
     if horizon is None or (self.committed and lead.present and lead.tracked is None):
       self._commit(frame, None, None, False, dt)
       if self.committed:
