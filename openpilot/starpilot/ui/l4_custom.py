@@ -96,6 +96,92 @@ def fuel_comparison(root: Path | None = None) -> str:
     return "unavailable"
 
 
+class FuelHeadline:
+  """The "comma vs you" text without making the screen wait for it.
+
+  Working it out reads every stored drive (0.2 s on a PC, seconds on the comma, more while it drives), and the panel
+  used to do that on the screen's own thread, once when it was built and again each time it was shown: the settings
+  stood still until the screen gave up and went back to the camera (the driver, 2026-12-03). Now the tile shows the
+  last answer at once (kept in a small file, so also right after a restart) and a background thread works out a new
+  one only when the stored drives or the tank have changed."""
+  WAITING = "working it out..."
+  RECHECK_S = 2.0      # how often the stored drives are looked at for a change (three file stats)
+  RECOMPUTE_S = 30.0   # a drive being recorded changes the store often: not more often than this
+
+  def __init__(self, root: Path | None = None, compute=None):
+    import threading
+    self._root = root
+    self._compute = compute or fuel_comparison
+    self._lock = threading.Lock()
+    self._text: str | None = None
+    self._stamp: list | None = None    # the store state the text was worked out from
+    self._thread = None
+    self._next_check = 0.0
+    self._next_compute = 0.0
+    self._loaded = False
+
+  def _base(self) -> Path:
+    return storage_root() if self._root is None else self._root
+
+  def _store_stamp(self) -> list:
+    base = self._base() / 'efficiency'
+    out = []
+    for path in (base / 'drives', base / 'tank.json', base / 'tank_history.json'):
+      try:
+        out.append(path.stat().st_mtime_ns)
+      except OSError:
+        out.append(0)
+    return out
+
+  def _work(self, stamp: list) -> None:
+    try:
+      os.setpriority(os.PRIO_PROCESS, __import__('threading').get_native_id(), 19)   # this thread only (Linux)
+    except (OSError, AttributeError):
+      pass
+    text = self._compute(self._root)
+    with self._lock:
+      self._text, self._stamp = text, stamp
+    try:
+      _write_json(self._base() / 'ui' / 'fuel_headline.json', {'stamp': stamp, 'text': text})
+    except OSError:
+      pass   # the answer is still shown; it is only worked out again after a restart
+
+  def text(self, now: float | None = None) -> str:
+    """The last known text, at once. Starts working out a new one in the background when the store has changed."""
+    import threading
+    import time
+    now = time.monotonic() if now is None else now
+    if not self._loaded:
+      self._loaded = True
+      doc = _read_json(self._base() / 'ui' / 'fuel_headline.json')
+      if doc and isinstance(doc.get('text'), str) and isinstance(doc.get('stamp'), list):
+        self._text, self._stamp = doc['text'], doc['stamp']
+    if now >= self._next_check and (self._thread is None or not self._thread.is_alive()):
+      self._next_check = now + self.RECHECK_S
+      stamp = self._store_stamp()
+      with self._lock:
+        stale = stamp != self._stamp
+      if stale and (self._text is None or now >= self._next_compute):
+        self._next_compute = now + self.RECOMPUTE_S
+        self._thread = threading.Thread(target=self._work, args=(stamp,), name='fuel_headline', daemon=True)
+        self._thread.start()
+    with self._lock:
+      return self._text if self._text is not None else self.WAITING
+
+  def wait(self, timeout: float = 10.0) -> None:
+    """For tests: until the background work is done."""
+    if self._thread is not None:
+      self._thread.join(timeout)
+
+
+_FUEL_HEADLINE = FuelHeadline()
+
+
+def fuel_headline() -> str:
+  """The "comma vs you" tile's text for the screen: never waits (FuelHeadline)."""
+  return _FUEL_HEADLINE.text()
+
+
 # ---------- params helpers ----------
 def _float_param(params, key: str, default: float) -> float:
   try:
