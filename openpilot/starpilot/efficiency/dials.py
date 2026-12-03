@@ -28,6 +28,15 @@ from pathlib import Path
 MPH = 0.44704
 EXPLOIT = 0.5            # an episode drives the center this often, a probe otherwise
 PULSE_GLIDE_ON_MPH = 0.75   # a Pulse and Glide band under this is off
+# The Pulse and Glide band is not searched in small steps from zero: a band whose glide ends before the engine has
+# stopped (coast.MIN_GLIDE_S) is gas-and-lift with the engine running, worse than steady cruise, and the search used
+# to halve its way down into exactly those (2 mph, then 1, then 0.5, which is "off" under another name: that probe,
+# identical to its center, read 4.9 % better at 89 % on 2026-12-02). From off, the probe is the smallest band that
+# pays at the speed the situation stands for; from there the band moves by its step and never back under that.
+# Highway only (the driver, 2026-12-03: "it's only for this speed band, I can't speak on others"): the engine's
+# stopping time is measured at 55 mph and up, the slower situations search their band as before.
+PULSE_GLIDE_REFERENCE_MPH = {'60+': 65.0}
+PULSE_GLIDE_GRID_MPH = 0.5
 # Dial definitions; a state file of another epoch starts over. 2 (2026-12-01): the steps had been halved by probes
 # that only looked like losses (under 3 % on a few noisy miles, at unmatched speeds) down to effects too small to
 # measure; they start again at the first step and the stored drives are judged again under the new rules.
@@ -137,6 +146,41 @@ def is_dial_variant(category: str, variant: str) -> bool:
   return decode(category, variant) is not None
 
 
+def pulse_glide_pays(context: str | None, set_mps: float, values: dict[str, float]) -> bool:
+  """This Pulse and Glide setting is off, the situation is not the highway, or its glide from this set speed lasts
+  long enough for the engine to stop."""
+  from openpilot.starpilot.controllers.coast import glide_pays
+  band = values.get('b', 0.0)
+  if band < PULSE_GLIDE_ON_MPH or context not in PULSE_GLIDE_REFERENCE_MPH:
+    return True
+  return glide_pays(set_mps, band * MPH, values.get('g', 0.0))
+
+
+def first_band_mph(context: str | None, high: float = 5.0) -> float | None:
+  """The smallest Pulse and Glide band (on the half-mph grid) whose glide pays at the speed this situation stands
+  for; None when even the driver's largest band does not (then there is nothing to try)."""
+  set_mph = PULSE_GLIDE_REFERENCE_MPH.get(context or '')
+  if set_mph is None:
+    return None
+  band = PULSE_GLIDE_GRID_MPH * 2
+  while band <= high + 1e-9:
+    if pulse_glide_pays(context, set_mph * MPH, {'b': band}):
+      return band
+    band += PULSE_GLIDE_GRID_MPH
+  return None
+
+
+def pulse_glide_band_allowed(context: str | None, values: dict[str, float]) -> bool:
+  """Off, or a band at or above the first one that pays in this situation."""
+  band = values.get('b', 0.0)
+  if band < PULSE_GLIDE_ON_MPH:
+    return band < 1e-9   # "on" under the switch-on band is off under another name: not a setting of its own
+  if context not in PULSE_GLIDE_REFERENCE_MPH:
+    return True   # only the highway is held to a first band
+  first = first_band_mph(context)
+  return first is not None and band >= first - 1e-9
+
+
 # ---------- per-situation state (center and steps), stored in experiments.json ----------
 @dataclass
 class Situation:
@@ -148,9 +192,13 @@ class Situation:
   # doubles the step (experiment_learn.judge_dials)
   last: dict[str, int] = field(default_factory=dict)
 
-  def probes(self, category: str) -> list[tuple[str, str, int]]:
-    """(variant, dial key, direction) for every one-step move of one dial that stays in range."""
+  def probes(self, category: str, context: str | None = None) -> list[tuple[str, str, int]]:
+    """(variant, dial key, direction) for every one-step move of one dial that stays in range. With the situation's
+    context the Pulse and Glide band keeps to bands whose glide pays (first_band_mph): from off straight to the
+    smallest such band, never under it again, and back to off from it."""
     out = []
+    ladder = category == 'pulse_glide' and context in PULSE_GLIDE_REFERENCE_MPH
+    first = first_band_mph(context) if ladder else None
     for d in DIALS[category]:
       if category == 'pulse_glide' and d.key in ('p', 'g') and self.center['b'] < PULSE_GLIDE_ON_MPH:
         continue   # with Pulse and Glide off its pulse and glide change nothing: only the band is worth probing
@@ -158,6 +206,14 @@ class Situation:
         x = d.clamp(self.center[d.key] + direction * self.step[d.key])
         if d.probe_low is not None:
           x = max(x, d.probe_low)
+        if ladder and d.key == 'b':
+          off = self.center['b'] < PULSE_GLIDE_ON_MPH
+          if first is None:
+            x = d.start if not off else self.center['b']        # no band pays here: only ever back to off
+          elif off:
+            x = first if direction > 0 else self.center['b']    # off: the one probe is the first band that pays
+          elif x < first - 1e-9:
+            x = d.start                                         # under the first band is off
         if abs(x - self.center[d.key]) > 1e-9:
           out.append((encode(category, {**self.center, d.key: x}), d.key, direction))
     return out

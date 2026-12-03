@@ -21,7 +21,7 @@ from openpilot.starpilot.diagnostics.features import EVENT, ChangeLog, log_error
 from openpilot.starpilot.efficiency import store, tank as tank_store
 from openpilot.starpilot.efficiency.experiment import BUDGET_FILE, read_budget_totals, read_tag
 from openpilot.starpilot.efficiency.car_signals import CABIN_ADDR, CLIMATE_ADDR, MDPS11_ADDR, MODE_ADDR, CarSignals
-from openpilot.starpilot.efficiency.hybrid import Cluster, PowerFlow, scan
+from openpilot.starpilot.efficiency.hybrid import Cluster, EnginePublisher, PowerFlow, scan
 from openpilot.starpilot.efficiency.ledger import Ledger, make_sample
 from openpilot.starpilot.obd.bluedriver import GRAMS_PER_GALLON
 
@@ -296,6 +296,9 @@ def main() -> None:
       pass
 
 
+ENGINE_PUBLISHER = EnginePublisher()
+
+
 def step(sm, can_sock, recorder: Recorder, messaging) -> None:
   """One radarState wake-up: CAN signals, GPS and the ledger sample (errors raise to the caller)."""
   # Every CAN batch is read for the drive-mode signals (the mode announcement lasts only a few frames); the
@@ -305,7 +308,9 @@ def step(sm, can_sock, recorder: Recorder, messaging) -> None:
     event = messaging.log_from_bytes(raw)
     if i == len(raws) - 1:
       frames = [(c.address, bytes(c.dat), c.src) for c in event.can]
-      recorder.observe_can(*scan(frames))
+      flow, cluster = scan(frames)
+      recorder.observe_can(flow, cluster)
+      ENGINE_PUBLISHER.publish(flow, time.monotonic())   # the car's EV state for plannerd's highway glide
       recorder.signals.update(frames)
     else:
       recorder.signals.update([(c.address, bytes(c.dat), c.src) for c in event.can if c.address in SIGNAL_ADDRS])

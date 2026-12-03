@@ -252,6 +252,38 @@ Each entry: what it does, where it lives, the commits, and what must survive a m
   center vs one-step probes, a win moves the center, both sides losing halves the step, 4 min/hr across centers,
   vetoed centers step back). Pulse and Glide band / pulse / glide regen via `coast.PulseGlideTuning`, tried at every
   speed. `experiment.json` `engine`: shadow (default), dials, presets. Tests `efficiency/tests/test_dials.py`.
+  **A highway glide has to outlast the engine (2026-12-03):** asked to coast at highway speed the engine stops
+  after a median 4 s (7 s at the 90th percentile, 162 highway segments), and the band search had halved its way down
+  to a 1 mph band at a set 65: 34 glides of 1.3 s in three minutes with the engine running through every one. For
+  the `60+` situation only (the driver: "I can't speak on others"): `coast.glide_seconds` / `MIN_GLIDE_S` (10 s)
+  decide what may be driven; from off the band probe is the smallest band whose glide pays (`dials.first_band_mph`,
+  3.5 mph at a set 65) and the band never goes under it again; a setting that does not pay at the current set speed
+  is not drawn (`DialExperimenter.draw`); Pulse and Glide takes no turn where no band up to 5 mph pays (set 68 and
+  up); short bands measured before cannot become the center (`pulse_glide_band_allowed`). **The glide counts from
+  EV** (the driver: "instead of going immediately to gliding from a pulse, it should be able to detect when it
+  goes into EV and figure out the math from there"): with `PulseGlideTuning.anchor` (this situation only) the band
+  is measured from the speed where the engine stopped (`CoastOwner.ev_bottom`; the car's own power-flow mode, 0x595
+  at 10 Hz, confirmed by the BlueDriver's rpm or by holding 1.5 s: `hybrid.EngineWatch`, handed from efficiencyd to
+  plannerd through /dev/shm/starpilot_car_engine.json; on the 12-03 morning drive the mode led the rpm by 1.4 s
+  going into EV and 0.5 s coming out, and 3 of 13 highway EV episodes were 1 s flashes with no engine stop), never
+  more than 5 mph under the set speed; an engine still running at the plain bottom of the band gets the pulse
+  there, one that starts again under it ends the glide at once. Simulated at a set 65 with the 3.5 mph band: the
+  engine off 4 s in (62.6 mph) gives 22 s electric down to 60, where the band measured from 65 gave 9 s. The
+  time budget charges this situation by the speed actually driven (`DialExperimenter`), not half the band. **The
+  lift test** (the
+  driver: "giving 0 gas to have the car enter EV mode before going into glide", then "I wanted it to test the lift
+  off and see if that'd help"): `efficiency/lift_test.py`. A lifting glide begins with a full lift until the
+  BlueDriver's rpm shows the engine stopped (7 s without a reading), then the feather (`PulseGlideTuning.lift`,
+  `CoastOwner.engine_on` from the experiment host); in ordinary driving a full lift stopped the engine in 62 % of
+  the measured stretches at 63-66 mph, a light request in 25 %. Whether that holds in Pulse and Glide, and saves
+  fuel, is measured on the car, in every speed group by itself (the driver: "the lift might work better at other
+  speeds as well"; under 60 a lifting glide also counts its band from EV, the plain glide there is unchanged): the
+  host's `lift_test.Recorder` draws each of the learner's glides lift or no lift (shuffled
+  blocks, half and half) and writes every cycle (glide plus the pulse back up) to `<efficiency>/lift_test.jsonl`
+  and the log (`pulse_glide_lift_test`): whether and when the engine stopped, the electric seconds, the cycle's
+  fuel, distance and battery change. With 20 whole cycles a side, the side that burns 3 % less fuel per mile (95 %)
+  gets three glides in four from the next drive on, the other keeps one in four. Read it with
+  `python -m openpilot.starpilot.efficiency.lift_test [file]`.
 - **Turn speed for signalled turns** (2026-11-14): `starpilot/navigation/turn_speed.py`. modeld's blinker-turn logic
   (`intent._timed_turn`) publishes side / turning / distance to the side road / its map angle to
   /dev/shm/starpilot_turn_status.json; plannerd's `TurnSpeedHost` caps the cruise target (`longitudinal_planner.update(
@@ -267,6 +299,11 @@ Each entry: what it does, where it lives, the commits, and what must survive a m
   17 recorded map-timed turns; the old 1 s + 3 m started the turn 1.7 s after the driver's steering passed 45 deg).
 - **Radar braking shadow trigger** (2026-11-14): `features.LeadAccelShadow` fires below -1.2 m/s2 for 2 radar frames
   (tuned on 392 segments: 90 % real, 8 false/hour, 0.2 s ahead of radard).
+- **L4 custom opens at once** (2026-12-03): the "comma vs you" tile read every stored drive on the screen's thread,
+  when the panel was built and again when it was shown, and the settings stood still until the screen went back to
+  the camera. `starpilot/ui/l4_custom.FuelHeadline`: the last answer at once (kept in `ui/fuel_headline.json`), a
+  low-priority background thread reworks it only when the stored drives or the tank changed (at most every 30 s).
+  The tile is the first in the panel. Tests `starpilot/ui/tests/test_l4_custom.py`.
 - **Pulse and Glide badge** (2026-11-14): `onroad.py` `_pulse_glide_badge` ("P&G: pulse/glide/on/hill pause",
   "Coasting") from `starpilotLongitudinalPlan` (`runtime_snapshot.pulse_glide_badge`; ui_state subscribes it as an
   optional service).

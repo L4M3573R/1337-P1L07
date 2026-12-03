@@ -164,6 +164,7 @@ def coast_accel(v: float, grade: float | None) -> float:
 # margin stops a test flapping at a band edge; Pulse and Glide swings up to its 5 mph band by design, so it gets that too.
 BAND_EXIT_MPS = 1.5 * MPH
 PULSE_GLIDE_SWING_MPS = 5.0 * MPH
+PULSE_GLIDE_EV_CONTEXTS = ('60+',)   # as dials.PULSE_GLIDE_REFERENCE_MPH: every glide here counts its band from EV
 SPEED_BAND_CATEGORIES = ('follow', 'uphill', 'downhill', 'cruise', 'hold', 'pulse_glide')
 
 
@@ -218,7 +219,7 @@ class Plan:
   accel_max: float | None = None           # cap the cruise acceleration
   pulse_glide: bool | None = None          # turn Pulse and Glide on / off (None: leave it)
   tag: str | None = None                   # 'category|context|variant' for the fuel ledger
-  pulse_glide_tuning: tuple[float, float, float] | None = None   # dials: band (m/s), pulse scale, glide extra regen
+  pulse_glide_tuning: tuple | None = None   # dials: band (m/s), pulse scale, glide extra regen, the speed group
 
 
 @dataclass
@@ -455,6 +456,9 @@ class Experimenter:
     # cruising (Pulse and Glide, cruise speed): until the road tilts into a hill or the speed drops away
     return dwell or (f.v_ego >= CRUISE_MIN_MPS - 2.0 and (f.grade is None or abs(f.grade) < GRADE_ENTER))
 
+  def _pulse_glide_worth_a_turn(self, f: Frame, context: str) -> bool:
+    return True
+
   def _enter(self, f: Frame) -> tuple[str, str] | None:
     if self.was_standstill and not f.standstill and f.v_ego < 3.0:
       return 'launch', 'launch'
@@ -474,7 +478,8 @@ class Experimenter:
     options = []
     if f.v_ego >= CRUISE_MIN_MPS and f.v_set >= CRUISE_MIN_MPS:
       # a cold engine keeps running through the glide (warm-up): Pulse and Glide then only adds speed swings
-      if not f.pulse_glide_by_driver and f.v_ego < self.pulse_glide_max_mps and f.engine_warm:
+      if (not f.pulse_glide_by_driver and f.v_ego < self.pulse_glide_max_mps and f.engine_warm and
+          self._pulse_glide_worth_a_turn(f, band(f.v_ego))):
         options.append(('pulse_glide', band(f.v_ego)))
       options.append(('cruise', band(f.v_ego)))
       options.append(('hold', context_of('hold', f.v_ego)))
@@ -737,9 +742,22 @@ class DialExperimenter(Experimenter):
     from openpilot.starpilot.efficiency.dials import new_situation
     return self.state.get(f'{category}|{context}') or new_situation(category)
 
+  def _pulse_glide_worth_a_turn(self, f: Frame, context: str) -> bool:
+    """On the highway Pulse and Glide takes a turn only where a band can be driven whose glide outlasts the engine
+    (coast.MIN_GLIDE_S) from this set speed: the learned band, or the next one to try. Elsewhere on the highway its
+    turns go to the other experiments."""
+    from openpilot.starpilot.efficiency.dials import (PULSE_GLIDE_ON_MPH, PULSE_GLIDE_REFERENCE_MPH, Situation, decode,
+                                                      pulse_glide_pays)
+    if context not in PULSE_GLIDE_REFERENCE_MPH:
+      return True
+    sit = self.situation_state('pulse_glide', context)
+    tries = [sit.center] + [decode('pulse_glide', v) for v, _, _ in Situation(sit.center, sit.step).probes('pulse_glide', context)]
+    return any(v is not None and v['b'] >= PULSE_GLIDE_ON_MPH and pulse_glide_pays(context, f.v_set, v) for v in tries)
+
   def draw(self, category: str, context: str) -> str:
     from openpilot.starpilot.efficiency.dials import (EXPLOIT, Situation, blocked_by_veto, costs_time, decode, encode,
-                                                      slower_than, start_values, step_back, vetoed_values)
+                                                      pulse_glide_pays, slower_than, start_values, step_back,
+                                                      vetoed_values)
     key = f'{category}|{context}'
     if category in SPEED_PICKS and self.speeds is not None and self.frame is not None:
       return self._draw_speed(category, context)
@@ -749,9 +767,15 @@ class DialExperimenter(Experimenter):
     values = step_back(category, sit.center, sit.step, vetoed)   # never a setting a veto covers, judged yet or not
     if not budget_ok and costs_time(category, values):
       values = start_values(category)   # out of minutes: normal driving
+    # on the highway a Pulse and Glide band whose glide from this set speed ends before the engine has stopped is
+    # not driven
+    pays = ((lambda v: pulse_glide_pays(context, self.frame.v_set, v)) if category == 'pulse_glide' and self.frame is not None
+            else (lambda v: True))
+    if not pays(values):
+      values = start_values(category)
     center = encode(category, values)
-    probes = [v for v, _, _ in Situation(values, sit.step).probes(category)
-              if not blocked_by_veto(category, decode(category, v), vetoed) and
+    probes = [v for v, _, _ in Situation(values, sit.step).probes(category, context)
+              if not blocked_by_veto(category, decode(category, v), vetoed) and pays(decode(category, v)) and
               (budget_ok or not slower_than(category, decode(category, v), values))]
     plan = self._testing(category, context)
     share = plan.get('probe_share')
@@ -865,7 +889,12 @@ class DialExperimenter(Experimenter):
     if f.gas or f.brake or not f.long_active:
       self.offset_mps = 0.0
     if values is not None and f.long_active:
-      self.spent_s += ongoing_time_s(ep.category, values, f.v_set, dt)
+      if ep.category == 'pulse_glide' and eff.pulse_glide is not None:
+        # a glide that counts its band from where the engine stopped (every highway glide, and a lifting glide at
+        # any speed) runs further under the set speed than half the band: the time is charged by the speed driven
+        self.spent_s += dt * max(f.v_set / max(f.v_ego, 1.0) - 1.0, 0.0) if f.v_set > 1.0 else 0.0
+      else:
+        self.spent_s += ongoing_time_s(ep.category, values, f.v_set, dt)
     ceiling = f.v_set + self.offset_mps if self.offset_mps < 0 else None
     if eff.stop_rate is not None and f.stop_distance_m is not None:
       stop_ceiling = math.sqrt(2.0 * self.stop_decel * max(f.stop_distance_m, 0.0))
@@ -877,7 +906,8 @@ class DialExperimenter(Experimenter):
     pulse_glide = tuning = None
     if ep is not None and ep.category == 'pulse_glide' and not f.pulse_glide_by_driver and values is not None:
       pulse_glide = eff.pulse_glide is not None
-      tuning = eff.pulse_glide
+      # every glide is part of its speed group's lift test (lift_test.py): the host draws each one lift or no lift
+      tuning = (*eff.pulse_glide, ep.context) if eff.pulse_glide is not None else None
     accel_max = eff.accel_max
     for cap in (hold_cap, float_cap):
       if cap is not None:

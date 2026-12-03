@@ -219,9 +219,89 @@ def test_in_shadow_the_fixed_variants_drive_and_the_dials_never_touch_the_plan(t
 def test_the_dials_also_find_out_whether_pulse_and_glide_pays_on_the_highway():
   exp = DialExperimenter(rng=random.Random(7))
   exp.cruise_turn = 0
-  assert exp._enter(Frame(0.0, 30.0, 30.0, True, grade=0.0)) == ('pulse_glide', '60+')
+  assert exp._enter(Frame(0.0, 29.0, 29.0, True, grade=0.0)) == ('pulse_glide', '60+')
   from openpilot.starpilot.efficiency.experiment import Experimenter
-  assert Experimenter()._enter(Frame(0.0, 30.0, 30.0, True, grade=0.0)) != ('pulse_glide', '60+')
+  assert Experimenter()._enter(Frame(0.0, 29.0, 29.0, True, grade=0.0)) != ('pulse_glide', '60+')
+
+
+# ---------- a glide has to outlast the engine (2026-12-03) ----------
+# The learner had halved the highway band from 2 mph to 1 and drove it at a set 65: 34 glides of 1.3 s in three
+# minutes, the engine running through every one. The driver: "at the end of those glides it would touch EV then
+# immediately pulse out of it", and "it's only for this speed band, I can't speak on others".
+def test_a_band_that_stays_above_the_feather_cut_off_glides_for_seconds_and_one_that_reaches_under_it_for_far_longer():
+  from openpilot.starpilot.controllers.coast import ENGINE_STOP_S, MIN_GLIDE_S, glide_pays, glide_seconds
+  assert glide_seconds(64.5 * dl.MPH, 1.0 * dl.MPH) == pytest.approx(1.7, abs=0.3)   # the probe that was driven
+  assert not glide_pays(64.5 * dl.MPH, 1.0 * dl.MPH) and not glide_pays(75.0 * dl.MPH, 5.0 * dl.MPH)
+  assert glide_pays(65.0 * dl.MPH, 3.5 * dl.MPH) and not glide_pays(65.0 * dl.MPH, 3.0 * dl.MPH)
+  # the lift loses speed faster than the feather it replaces, so the same band is a shorter glide with it
+  assert glide_seconds(62.0 * dl.MPH, 3.0 * dl.MPH, 0.0, ENGINE_STOP_S) < glide_seconds(62.0 * dl.MPH, 3.0 * dl.MPH) - 10
+  assert glide_seconds(65.0 * dl.MPH, 3.5 * dl.MPH, 0.2, ENGINE_STOP_S) < MIN_GLIDE_S   # extra regen ends it sooner
+  assert glide_seconds(65.0 * dl.MPH, 0.0) == 0.0 and glide_seconds(float('nan'), 1.0) == 0.0
+  # the highway situation asks the glide for the lift
+  exp = DialExperimenter(rng=random.Random(1), state={'pulse_glide|60+': dl.Situation({'b': 3.5, 'p': 1.0, 'g': 0.0},
+                                                                                     {'b': 1.0, 'p': 0.2, 'g': 0.2})})
+  exp.rng.random = lambda: 0.0   # the center
+  exp.cruise_turn = 0
+  for i in range(40):
+    plan = exp.sample(Frame(i * 0.05, 29.0, 29.0, True, grade=0.0))
+  assert plan.tag == 'pulse_glide|60+|b3.5p1.00g0.00' and plan.pulse_glide_tuning == (3.5 * dl.MPH, 1.0, 0.0, '60+')
+  # its band counts from where the engine stopped, so the glide can run to 5 mph under the set speed: the driver's
+  # minutes are charged by the speed actually driven, not by half the band
+  before = exp.spent_s
+  exp.sample(Frame(40 * 0.05, 27.0, 29.0, True, grade=0.0))
+  assert exp.spent_s - before == pytest.approx(0.05 * (29.0 / 27.0 - 1.0))
+  before = exp.spent_s
+  exp.sample(Frame(41 * 0.05, 29.0, 29.0, True, grade=0.0))
+  assert exp.spent_s == before   # at the set speed it costs nothing
+
+
+def test_on_the_highway_the_band_probe_from_off_is_the_first_band_whose_glide_pays_and_it_never_goes_under_it():
+  assert dl.first_band_mph('60+') == 3.5
+  assert dl.new_situation('pulse_glide').probes('pulse_glide', '60+') == [('b3.5p1.00g0.00', 'b', 1)]
+  # the stored highway state of 2026-12-02 (step halved to 1 mph) no longer asks for a 1 mph band
+  halved = dl.Situation({'b': 0.0, 'p': 1.0, 'g': 0.0}, {'b': 1.0, 'p': 0.2, 'g': 0.2})
+  assert halved.probes('pulse_glide', '60+') == [('b3.5p1.00g0.00', 'b', 1)]
+  on = dl.Situation({'b': 3.5, 'p': 1.0, 'g': 0.0}, {'b': 1.0, 'p': 0.2, 'g': 0.2})
+  bands = {v for v, k, _ in on.probes('pulse_glide', '60+') if k == 'b'}
+  assert bands == {'b4.5p1.00g0.00', 'b0.0p1.00g0.00'}   # one step down from the first band is off
+
+
+def test_the_slower_situations_search_their_band_as_before():
+  for context in ('25-30', '30-45', '45-60'):
+    assert dl.first_band_mph(context) is None
+    assert dl.new_situation('pulse_glide').probes('pulse_glide', context) == dl.new_situation('pulse_glide').probes('pulse_glide')
+    assert dl.pulse_glide_band_allowed(context, {'b': 1.0, 'p': 1.0, 'g': 0.0})
+  exp = DialExperimenter(rng=random.Random(3))
+  exp.state['pulse_glide|30-45'] = dl.Situation({'b': 1.0, 'p': 1.0, 'g': 0.0}, {'b': 1.0, 'p': 0.2, 'g': 0.2})
+  exp.frame = Frame(0.0, 18.0, 18.0, True, grade=0.0)
+  assert 'b1.0p1.00g0.00' in {exp.draw('pulse_glide', '30-45') for _ in range(40)}
+
+
+def test_a_short_band_measured_before_cannot_become_the_center():
+  # 1 mph and the half-mph "band" (off under another name) both read as big savings in the stored highway drives
+  data = _data(random.Random(21), 'b0.0p1.00g0.00', {'b1.0p1.00g0.00': (0.034, 55.0), 'b0.5p1.00g0.00': (0.034, 55.0)},
+               category='pulse_glide', context='60+')
+  state, report = el.judge_dials(data, {'pulse_glide|60+': dl.Situation({'b': 0.0, 'p': 1.0, 'g': 0.0},
+                                                                        {'b': 1.0, 'p': 0.2, 'g': 0.2})}, {})
+  assert state['pulse_glide|60+'].center['b'] == 0.0
+  assert set(report['pulse_glide|60+']['probes']) == {'b3.5p1.00g0.00'}
+
+
+def test_pulse_and_glide_takes_no_turn_at_a_set_speed_where_no_glide_can_outlast_the_engine():
+  exp = DialExperimenter(rng=random.Random(7))
+  exp.cruise_turn = 0
+  assert exp._enter(Frame(0.0, 33.5, 33.5, True, grade=0.0)) != ('pulse_glide', '60+')   # set 75: 5 mph is a 7 s glide
+  exp.cruise_turn = 0
+  assert exp._enter(Frame(0.0, 30.0, 30.0, True, grade=0.0)) != ('pulse_glide', '60+')   # set 67: the first probe is 6 s
+  # with a learned 5 mph band, set 67 glides 15 s: it is driven there, and at set 75 the car cruises steadily instead
+  exp.state['pulse_glide|60+'] = dl.Situation({'b': 5.0, 'p': 1.0, 'g': 0.0}, {'b': 1.0, 'p': 0.2, 'g': 0.2})
+  exp.cruise_turn = 0
+  assert exp._enter(Frame(0.0, 30.0, 30.0, True, grade=0.0)) == ('pulse_glide', '60+')
+  exp.frame = Frame(0.0, 33.5, 33.5, True, grade=0.0)
+  assert {exp.draw('pulse_glide', '60+') for _ in range(40)} == {'b0.0p1.00g0.00'}
+  exp.frame = Frame(0.0, 30.0, 30.0, True, grade=0.0)
+  drawn = {exp.draw('pulse_glide', '60+') for _ in range(80)}
+  assert 'b5.0p1.00g0.00' in drawn and 'b4.0p1.00g0.00' not in drawn   # 4 mph from 67 is a 6.6 s glide
 
 
 def test_with_pulse_and_glide_off_only_its_band_is_probed():

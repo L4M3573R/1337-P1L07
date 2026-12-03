@@ -12,9 +12,9 @@ import math
 import time
 from pathlib import Path
 
-from openpilot.starpilot.efficiency.experiment import (BUDGET_FILE, STATUS_PATH, STOP_GAP_M, DialExperimenter, Experimenter,
-                                                       Frame, Plan, load_budget, load_vetoes, load_winners, save_vetoes,
-                                                       write_status)
+from openpilot.starpilot.efficiency.experiment import (BUDGET_FILE, PULSE_GLIDE_EV_CONTEXTS, STATUS_PATH, STOP_GAP_M,
+                                                       DialExperimenter, Experimenter, Frame, Plan, load_budget,
+                                                       load_vetoes, load_winners, save_vetoes, write_status)
 
 KPH_TO_MS = 1 / 3.6
 SOC_READ_S = 1.0
@@ -98,6 +98,15 @@ class ExperimentHost:
     self.we_turned_pulse_glide_on = False
     self.soc: float | None = None
     self.engine_on: bool | None = None   # by the BlueDriver's rpm; None without a reading
+    self.fuel_g: float | None = None     # the BlueDriver's fuel burnt this drive (grams)
+    self.lift_tests: dict = {}           # speed group -> lift_test.Recorder: draws and measures its glides
+    self.lift_records: list = []         # what the lift test has measured so far (read as the drive starts)
+    self.lift_ctx: str | None = None     # the speed group of the learner's Pulse and Glide driving now
+    # The engine for the learner's glides: the car's own power-flow mode (10 Hz, hybrid.py) with the BlueDriver's rpm
+    from openpilot.starpilot.efficiency.hybrid import CAR_ENGINE_PATH, EngineWatch
+    self.car_engine_path = CAR_ENGINE_PATH
+    self.engine_watch = EngineWatch()
+    self.glide_engine_on: bool | None = None
     self.next_soc = 0.0
     self.engine_warm = False   # no BlueDriver coolant reading yet: treated as cold
     self.next_status = 0.0
@@ -134,6 +143,10 @@ class ExperimentHost:
     self.driver_pulse_glide = False
     self.we_turned_pulse_glide_on = False
     self.engine_warm = False
+    from openpilot.starpilot.efficiency import lift_test
+    self.lift_records = lift_test.load(root / lift_test.FILE)
+    self.lift_tests = {}
+    self.lift_ctx = None
     from openpilot.starpilot.diagnostics.features import ChangeLog
     self.log = ChangeLog('efficiency_experiment', min_gap_s=1.0)
 
@@ -177,10 +190,13 @@ class ExperimentHost:
       rpm = live.get('rpm')
       self.engine_on = (rpm >= ENGINE_ON_RPM if isinstance(rpm, (int, float)) and not isinstance(rpm, bool) and
                         0 <= rpm <= 10000 else None)
+      fuel = live.get('fuel_g')
+      self.fuel_g = float(fuel) if isinstance(fuel, (int, float)) and not isinstance(fuel, bool) and fuel >= 0 else None
       self.observe_coolant(live.get('coolant'))
     except Exception:
       self.soc = None
       self.engine_on = None
+      self.fuel_g = None
 
   def observe_coolant(self, coolant) -> None:
     """Warm once the coolant reaches ENGINE_WARM_C; a missing reading keeps the last call (cold until one arrives)."""
@@ -239,7 +255,8 @@ class ExperimentHost:
         self.exp.vetoes = dict(merged)
         self.saved_vetoes = dict(merged)
         save_vetoes(path, merged, background=True)   # this is the planner's loop: the synced write happens off it
-      self._apply_pulse_glide(plan, owner)
+      self._apply_pulse_glide(plan, owner, now)
+      self._lift_test_step(now, owner, v_ego)
       if now >= self.next_status or plan.tag != self.last_tag:
         self.next_status = now + STATUS_WRITE_S
         self.last_tag = plan.tag
@@ -254,9 +271,20 @@ class ExperimentHost:
       log_error('efficiency_experiment', e, where='host')
       return None
 
-  def _apply_pulse_glide(self, plan: Plan, owner) -> None:
+  def _apply_pulse_glide(self, plan: Plan, owner, now: float | None = None) -> None:
     if owner is None:
       return
+    now = self.clock() if now is None else now
+    self.lift_ctx = None
+    if hasattr(owner, 'engine_on'):
+      # the glide waits for EV and counts its band from there: the car's own EV state while Pulse and Glide is ours
+      # (read 20 times a second only then), the BlueDriver's rpm otherwise
+      car = None
+      if self.we_turned_pulse_glide_on or plan.pulse_glide is True:
+        from openpilot.starpilot.efficiency.hybrid import read_car_engine
+        car = read_car_engine(now, self.car_engine_path)
+      self.glide_engine_on = self.engine_watch.update(car, self.engine_on, now)
+      owner.engine_on = self.glide_engine_on
     if self.driver_pulse_glide:
       if getattr(owner, 'tuning', None) is not None:
         owner.tuning = None   # the driver took Pulse and Glide over: their band and the normal pulse and glide
@@ -268,7 +296,13 @@ class ExperimentHost:
     if plan.pulse_glide is True and self.we_turned_pulse_glide_on:
       from openpilot.starpilot.controllers.coast import PulseGlideTuning
       tuning = plan.pulse_glide_tuning
-      owner.tuning = PulseGlideTuning(*tuning) if tuning is not None else None
+      # each glide is part of its speed group's lift test (lift_test.py): drawn lift or no lift. A lifting glide
+      # counts its band from where the engine stopped (coast.PulseGlideTuning.anchor); on the highway every glide does.
+      ctx = tuning[3] if tuning is not None and len(tuning) > 3 and isinstance(tuning[3], str) else None
+      self.lift_ctx = ctx
+      lift = self._lift_recorder(ctx).lift if ctx is not None else False
+      owner.tuning = (PulseGlideTuning(*tuning[:3], lift=lift, anchor=lift or ctx in PULSE_GLIDE_EV_CONTEXTS)
+                      if tuning is not None else None)
     elif hasattr(owner, 'tuning'):
       owner.tuning = None   # the driver's own Pulse and Glide, or none: their band, the normal pulse and glide
     if plan.pulse_glide is not True and self.we_turned_pulse_glide_on:
@@ -277,3 +311,31 @@ class ExperimentHost:
         owner.pulse_glide = False
         owner.change_reason = 'efficiency experiment ended'
       self.we_turned_pulse_glide_on = False
+
+  def _lift_test_step(self, now: float, owner, v_ego: float) -> None:
+    """Measures the learner's highway glides for the lift test and writes each finished cycle down."""
+    if owner is None:
+      return
+    tuning = getattr(owner, 'tuning', None)
+    driving = tuning is not None and getattr(owner, 'pulse_glide', False)
+    for ctx, recorder in self.lift_tests.items():   # the group driving now; any other only closes what it had open
+      record = recorder.step(now, active=bool(driving and ctx == self.lift_ctx),
+                             coasting=bool(getattr(owner, 'coasting', False)),
+                             band_mps=tuning.band_mps if tuning is not None else 0.0, v_ego=v_ego,
+                             engine_on=self.glide_engine_on, fuel_g=self.fuel_g, soc=self.soc,
+                             obd_engine_on=self.engine_on, source=self.engine_watch.source)
+      if record is None:
+        continue
+      from openpilot.common.swaglog import cloudlog
+      from openpilot.starpilot.diagnostics.features import EVENT
+      from openpilot.starpilot.efficiency import lift_test
+      cloudlog.event(EVENT, feature='pulse_glide_lift_test', **record)
+      lift_test.append_later(self.root_now / lift_test.FILE, record)
+
+  def _lift_recorder(self, ctx: str):
+    """This speed group's lift test, begun with what the file says about it so far."""
+    recorder = self.lift_tests.get(ctx)
+    if recorder is None:
+      from openpilot.starpilot.efficiency import lift_test
+      recorder = self.lift_tests[ctx] = lift_test.Recorder(lift_test.lift_share(self.lift_records, ctx), ctx=ctx)
+    return recorder

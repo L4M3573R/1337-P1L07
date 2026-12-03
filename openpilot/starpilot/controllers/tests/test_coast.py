@@ -359,3 +359,150 @@ def test_pulse_and_glide_hands_back_to_cruise_under_a_lower_ceiling_or_when_it_w
   # forced coast and no plan are not this function's business
   assert not yields_cruise(CoastPlan(True, -0.6), set_mps, turn, set_mps)
   assert not yields_cruise(None, set_mps, turn, set_mps)
+
+
+# ---------- the lift before the learner's highway glide (2026-12-03) ----------
+# The driver: "maybe for pulse and glide test giving 0 gas to have the car enter EV mode before going into glide".
+def _highway_glide(owner, **changes):
+  """One sample of a glide at 62 mph (under the feather cut-off) inside a set-65 band that reaches down to 61.5."""
+  return sample(owner, speed_mps=62.0 * 0.44704, target_mps=65.0 * 0.44704, delta_mps=3.5 * 0.44704, **changes)
+
+
+def _gliding_owner(tuning=True, engine_on=True, lift=True):
+  from openpilot.starpilot.controllers.coast import PulseGlideTuning
+  owner = CoastOwner()
+  assert owner.toggle(14, long_active=True)
+  owner.coasting = True
+  owner.tuning = PulseGlideTuning(3.5 * 0.44704, 1.0, 0.0, lift) if tuning else None
+  owner.engine_on = engine_on
+  return owner
+
+
+def test_the_learners_highway_glide_lifts_off_completely_until_the_engine_has_stopped_and_then_feathers():
+  owner = _gliding_owner()
+  for _ in range(60):   # eased in at TRANSITION_JERK, then held: no push at all while the engine runs
+    plan = _highway_glide(owner)
+  assert plan.pulse_coasting and plan.accel_target == pytest.approx(regen_glide_accel(62.0 * 0.44704))
+  owner.engine_on = False
+  for _ in range(60):
+    plan = _highway_glide(owner)
+  assert plan.accel_target == pytest.approx(FEATHER_ACCEL) and owner.lift_done
+  owner.engine_on = True   # the engine coming back in this glide does not start another lift: no gas-and-lift inside it
+  for _ in range(20):
+    plan = _highway_glide(owner)
+  assert plan.accel_target == pytest.approx(FEATHER_ACCEL)
+
+
+def test_without_an_engine_reading_the_lift_lasts_as_long_as_a_slow_engine_stop():
+  from openpilot.starpilot.controllers.coast import ENGINE_STOP_SLOW_S
+  owner = _gliding_owner(engine_on=None)
+  for _ in range(round(ENGINE_STOP_SLOW_S / DT) - 2):
+    plan = _highway_glide(owner)
+  assert plan.accel_target == pytest.approx(regen_glide_accel(62.0 * 0.44704))
+  for _ in range(60):
+    plan = _highway_glide(owner)
+  assert plan.accel_target == pytest.approx(FEATHER_ACCEL)
+
+
+def test_the_next_glide_lifts_again():
+  owner = _gliding_owner(engine_on=False)
+  for _ in range(40):
+    _highway_glide(owner)
+  assert owner.lift_done and owner.glide_s > 1.0
+  sample(owner, speed_mps=61.0 * 0.44704, target_mps=65.0 * 0.44704, delta_mps=3.5 * 0.44704)   # the bottom: the pulse
+  assert not owner.coasting and not owner.lift_done and owner.glide_s == 0.0
+
+
+def test_the_drivers_own_glide_and_the_slower_roads_keep_the_plain_feather():
+  mine = _gliding_owner(tuning=False)   # the driver's Pulse and Glide: no learner settings
+  for _ in range(60):
+    plan = _highway_glide(mine)
+  assert plan.accel_target == pytest.approx(FEATHER_ACCEL)
+  slow = _gliding_owner(lift=False)   # the learner's glide on a slower road: not measured there, so no lift
+  for _ in range(60):
+    plan = sample(slow, speed_mps=44.0 * 0.44704, target_mps=45.0 * 0.44704, delta_mps=2.0 * 0.44704)
+  assert plan.accel_target == pytest.approx(FEATHER_ACCEL)
+
+
+# ---------- the highway glide counts from EV (2026-12-03) ----------
+# The driver: "instead of going immediately to gliding from a pulse, it should be able to detect when it goes into EV
+# and figure out the math from there".
+SET, BAND = 65.0 * 0.44704, 3.5 * 0.44704
+
+
+def _anchored_owner(engine_on=True, anchor=True):
+  from openpilot.starpilot.controllers.coast import PulseGlideTuning
+  owner = CoastOwner()
+  assert owner.toggle(14, long_active=True)
+  owner.tuning = PulseGlideTuning(BAND, 1.0, 0.0, True, anchor)
+  owner.engine_on = engine_on
+  assert at(owner, 65.0).pulse_coasting   # the top of the band: the glide begins
+  return owner
+
+
+def at(owner, mph):
+  return sample(owner, speed_mps=mph * 0.44704, target_mps=SET, delta_mps=BAND)
+
+
+def test_an_engine_that_never_stops_gets_the_pulse_at_the_plain_bottom_of_the_band():
+  owner = _anchored_owner()
+  for mph in (64.0, 63.0, 62.0):
+    plan = at(owner, mph)
+    assert plan.pulse_coasting and plan.band_bottom_mps == pytest.approx(61.5 * 0.44704)
+  assert at(owner, 61.4).pulsing and owner.ev_bottom is None
+
+
+def test_once_the_engine_has_stopped_the_glide_runs_a_whole_band_from_there_but_never_past_five_under_the_set_speed():
+  owner = _anchored_owner()
+  at(owner, 63.0)
+  owner.engine_on = False   # EV at 62.5
+  plan = at(owner, 62.5)
+  assert plan.band_bottom_mps == pytest.approx(60.0 * 0.44704)   # 62.5 - 3.5 would be 59: the driver's 5 mph holds
+  for mph in (61.5, 61.0, 60.5, 60.2):   # under the plain bottom (61.5) and still gliding, electric
+    plan = at(owner, mph)
+    assert plan.pulse_coasting and plan.accel_target == pytest.approx(FEATHER_ACCEL, abs=0.2)
+  assert at(owner, 59.95).pulsing
+  # the next glide starts over: its band is the plain one until the engine stops again
+  owner.engine_on = True
+  for _ in range(400):
+    if at(owner, 65.0).pulse_coasting:
+      break
+  assert at(owner, 64.0).band_bottom_mps == pytest.approx(61.5 * 0.44704) and owner.ev_bottom is None
+  # an early EV (at 64.5) is a whole band from there, not more
+  owner.engine_on = False
+  assert at(owner, 64.5).band_bottom_mps == pytest.approx(61.0 * 0.44704)
+
+
+def test_the_dash_ratio_reaches_the_five_mph_limit_too():
+  owner = _anchored_owner()
+  owner.engine_on = False
+  plan = sample(owner, speed_mps=62.5 * 0.44704, target_mps=SET, delta_mps=BAND, max_delta_mps=5.0 * 0.44704 / 1.02)
+  assert plan.band_bottom_mps == pytest.approx(SET - 5.0 * 0.44704 / 1.02)
+
+
+def test_an_engine_that_starts_again_under_the_plain_bottom_ends_the_glide_at_once():
+  owner = _anchored_owner()
+  owner.engine_on = False
+  at(owner, 62.5)
+  assert at(owner, 61.0).pulse_coasting
+  owner.engine_on = True
+  assert at(owner, 60.9).pulsing and owner.ev_bottom is None
+  # and one that starts again above it glides on to the plain bottom, without a second count from EV
+  owner = _anchored_owner()
+  owner.engine_on = False
+  at(owner, 64.5)
+  owner.engine_on = True
+  assert at(owner, 63.0).band_bottom_mps == pytest.approx(61.5 * 0.44704)
+  owner.engine_on = False
+  assert at(owner, 62.5).band_bottom_mps == pytest.approx(61.5 * 0.44704) and at(owner, 61.4).pulsing
+
+
+def test_without_the_anchor_the_band_stays_where_it_is():
+  owner = _anchored_owner(anchor=False)   # a slower situation
+  owner.engine_on = False
+  assert at(owner, 62.5).band_bottom_mps == pytest.approx(61.5 * 0.44704) and at(owner, 61.4).pulsing
+  mine = CoastOwner()   # the driver's own Pulse and Glide
+  assert mine.toggle(14, long_active=True)
+  mine.engine_on = False
+  assert at(mine, 65.0).pulse_coasting and at(mine, 62.5).band_bottom_mps == pytest.approx(61.5 * 0.44704)
+

@@ -37,8 +37,9 @@ from typing import NamedTuple
 import numpy as np
 
 from openpilot.starpilot.efficiency.dials import (ACCELERATE_CONTEXTS, DIALS, EXPLOIT, Situation, blocked_by_veto, decode,
-                                                  encode, is_dial_variant, new_situation, normalized, season_state,
-                                                  state_doc, step_back, vetoed_values)
+                                                  encode, is_dial_variant, new_situation, normalized,
+                                                  pulse_glide_band_allowed, season_state, state_doc, step_back,
+                                                  vetoed_values)
 from openpilot.starpilot.efficiency.experiment import (ACCELERATE_ENGINE, ACCELERATE_EV, CATEGORIES, MPH, POOLED,
                                                        POOLED_CONTEXT, TIME_BUDGET_S_PER_H, VETO_LIMIT, load_vetoes,
                                                        outside_band)
@@ -618,7 +619,7 @@ def judge_dials(data: dict, state: dict[str, Situation], vetoes: dict[str, int],
       continue
     lost: dict[str, set] = {}
     best = None
-    probes = sit.probes(category)
+    probes = sit.probes(category, context)
     # Settings measured earlier that lie between the center and a probe (a finer step once tried, 2026-12-01): they
     # are not driven as probes, but what the car already measured there can still move the dial; it never counts as
     # a loss for the step.
@@ -629,6 +630,8 @@ def judge_dials(data: dict, state: dict[str, Situation], vetoes: dict[str, int],
       if values is None:
         continue
       moved = [k for k in values if abs(values[k] - sit.center[k]) > 1e-9]
+      if category == 'pulse_glide' and not pulse_glide_band_allowed(context, values):
+        continue   # a band whose glide never stops the engine (driven before 2026-12-03) is no setting to move to
       if len(moved) == 1 and moved[0] in dials_probed and abs(values[moved[0]] - sit.center[moved[0]]) < sit.step[moved[0]] - 1e-9:
         reach.append((variant, moved[0], 0))
     for variant, dial, direction in probes + reach:
@@ -663,13 +666,13 @@ def judge_dials(data: dict, state: dict[str, Situation], vetoes: dict[str, int],
       pending.append(best)
       continue
     for d in DIALS[category]:
-      sides = {direction for _, dial, direction in sit.probes(category) if dial == d.key}
+      sides = {direction for _, dial, direction in probes if dial == d.key}
       if sides and lost.get(d.key, set()) >= sides:
         sit.step[d.key] = max(d.finest, sit.step[d.key] / 2.0)
         sit.last.pop(d.key, None)   # closing in: the next move starts a new run, it does not stride out
     # settled: every step is at its finest and every probe lost. A probe that is ahead but not yet sure is still
     # being searched (2026-12-01: a launch probe 13.5 % ahead at 90 % read "settled", its step starts at the finest)
-    all_lost = all(lost.get(dial, set()) >= {direction} for _, dial, direction in sit.probes(category))
+    all_lost = all(lost.get(dial, set()) >= {direction} for _, dial, direction in sit.probes(category, context))
     settled = all_lost and all(sit.step[d.key] <= d.finest + 1e-9 for d in DIALS[category])
     entry['status'] = ('settled' if settled and not any(v == 'collecting' for v in entry['probes'].values())
                        else 'collecting' if not center_rows else 'searching')
@@ -771,7 +774,7 @@ def testing_plan(drives: list[list[dict]], season: str | None, state: dict[str, 
     settled = entry.get('status') == 'settled'
     picked = 'chosen from' in str(entry.get('status', ''))   # its speed is picked from the measured MPG, no probes
     sit = state.get(key) or new_situation(category)
-    probes = max(len(sit.probes(category)), 1)
+    probes = max(len(sit.probes(category, key.split('|', 1)[1])), 1)
     per_episode = category in PER_EPISODE
     rate = (u['episodes'] if per_episode else u['miles']) / hours if hours > 0 else 0.0
     need = DIAL_MIN_EPISODES if per_episode else DIAL_MIN_MILES

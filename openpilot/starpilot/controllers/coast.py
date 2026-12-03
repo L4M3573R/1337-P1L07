@@ -67,6 +67,53 @@ def regen_glide_accel(speed_mps):
   return -(GLIDE_C0 + GLIDE_C2 * speed_mps ** 2)
 
 
+# A glide pays only once the engine has stopped. Asked to coast at 55 mph and up, the Elantra's engine stops after a
+# median 4 s (7 s at the 90th percentile at 63-66 mph; 472 light-load stretches in 162 highway segments, 2026-12-03).
+# A glide shorter than that never leaves the engine: a learner probe with a 1 mph band at 64 mph made 34 glides of
+# 1.3 s, the engine ran through every one, and the 3 s gas-and-lift kept the car out of the 26 s electric stretch it
+# found by itself in steady cruise right after ("it would touch EV then immediately pulse out of it").
+MIN_GLIDE_S = 10.0
+ENGINE_STOP_S = 4.0
+ENGINE_STOP_SLOW_S = 7.0
+# The lift (the driver, 2026-12-03: "giving 0 gas to have the car enter EV mode before going into glide"). In the same
+# segments a full lift stopped the engine in 62 % of the stretches at 63-66 mph (40 % at 60-63), a light request like
+# the feather in 25 % (5 %), after a median 9.5 s. Those were stretches of ordinary driving, not Pulse and Glide, and
+# the driver wants it tried on the car ("I wanted it to test the lift off and see if that'd help put the car in EV
+# before gliding"): a glide that is drawn to lift (PulseGlideTuning.lift, by efficiency/lift_test.py, about half of
+# the learner's glides) lifts off completely until the engine has stopped and only then feathers; the others glide
+# as before. Every speed group is tested by itself ("the lift might work better at other speeds as well").
+#
+# The glide counts from EV (the driver, 2026-12-03: "instead of going immediately to gliding from a pulse, it should
+# be able to detect when it goes into EV and figure out the math from there"). A band measured from the set speed
+# spends its first mph getting the engine to stop: with the engine off at 62.5 in a 65-61.5 band the electric glide
+# was 1 mph long ("it would touch EV then immediately pulse out of it"). With PulseGlideTuning.anchor (every
+# learner glide on the highway, and a lifting glide at any speed: the lift is the step before the glide) the band is
+# measured from the speed where the engine stopped: the glide then runs a whole band further in EV, never more than
+# MAX_BAND_MPS under the set speed. An engine that has not stopped by the plain bottom of the band gets the pulse
+# there as before, and one that starts again under it ends the glide at once.
+
+
+def glide_seconds(set_mps, band_mps, extra=0.0, lift_s=0.0):
+  """Seconds a glide takes to fall through the band from the set speed on a flat road. Under the feather cut-off the
+  car loses speed far more slowly, so a band that reaches under it glides several times longer. lift_s: the glide
+  begins with this long a full lift, which under the cut-off loses speed faster than the feather."""
+  values = (set_mps, band_mps, extra, lift_s)
+  if not all(type(x) in (int, float) and math.isfinite(x) for x in values) or band_mps <= 0 or set_mps <= 0 or extra < 0:
+    return 0.0
+  seconds, v, low, dt = 0.0, set_mps, max(set_mps - band_mps, 0.0), 0.05
+  while v > low + 1e-9 and seconds < 600.0:
+    accel = regen_glide_accel(v) if seconds < lift_s else glide_accel(v, 0.0)
+    v += (accel - extra) * dt
+    seconds += dt
+  return seconds
+
+
+def glide_pays(set_mps, band_mps, extra=0.0):
+  """The learner's highway glide through this band lasts long enough for the engine to stop and stay stopped a
+  while, also when it begins with the lift (the shorter of the two glides the lift test draws)."""
+  return glide_seconds(set_mps, band_mps, extra, ENGINE_STOP_S) >= MIN_GLIDE_S
+
+
 def raw_cluster_ratio(car_state) -> float | None:
   """One sample of dash speedometer / wheel speed, or None when it is not usable."""
   try:
@@ -120,6 +167,8 @@ class PulseGlideTuning:
   band_mps: float      # dash-speed band (capped at MAX_BAND_MPS like the driver's)
   pulse_scale: float   # share of the normal pulse acceleration
   glide_extra: float   # m/s^2 of regen beyond the plain glide (0: the plain glide)
+  lift: bool = False   # begin the glide with a full lift until the engine has stopped (the lift test draws it per glide)
+  anchor: bool = False   # the band counts from the speed where the engine stopped
 
 
 @dataclass(frozen=True)
@@ -167,6 +216,14 @@ class CoastOwner:
     # The fuel learner's Pulse and Glide settings while it has Pulse and Glide on (efficiency/dials.py), set every
     # cycle by the experiment host; None: the driver's band, the normal pulse and the plain glide.
     self.tuning: PulseGlideTuning | None = None
+    # The engine is running (the BlueDriver's rpm, from the experiment host each cycle; None: no reading), and the
+    # learner's lifting glide in progress: how long it has run and whether its lift is over.
+    self.engine_on: bool | None = None
+    self.glide_s = 0.0
+    self.lift_done = False
+    # The anchored glide in progress: its bottom once the engine has stopped, and whether the engine came back.
+    self.ev_bottom: float | None = None
+    self.ev_lost = False
 
   def reset(self, reason: str = 'reset'):
     self.__init__()
@@ -184,7 +241,7 @@ class CoastOwner:
     return False
 
   def sample(self, *, admitted, active, gas, brake, speed_mps, target_mps, delta_mps, pitch,
-             lead_relevant, stop_context):
+             lead_relevant, stop_context, max_delta_mps=MAX_BAND_MPS):
     values = (speed_mps, target_mps, delta_mps)
     # At a stop the filtered vEgo undershoots a hair below zero (about -0.0001 m/s while vEgoRaw is 0): that is a
     # standstill, not bad data, and must not wipe the driver's Pulse and Glide choice. Real reversing still resets.
@@ -216,6 +273,15 @@ class CoastOwner:
         elif abs(pitch) >= math.radians(3.0):
           self.hill_paused = True
       lower = target_mps - delta_mps
+      if self.coasting and self.tuning is not None and self.tuning.anchor:
+        if self.engine_on is False and self.ev_bottom is None and not self.ev_lost:
+          # EV: the glide proper begins here, a whole band from this speed (never past the driver's limit)
+          floor = target_mps - max_delta_mps if type(max_delta_mps) in (int, float) and math.isfinite(max_delta_mps) else lower
+          self.ev_bottom = min(lower, max(speed_mps - delta_mps, floor))
+        elif self.engine_on is True and self.ev_bottom is not None:
+          self.ev_bottom, self.ev_lost = None, True   # the engine is back: no gliding on with it running
+        if self.ev_bottom is not None:
+          lower = self.ev_bottom
       band = (target_mps, lower)
       available = not (self.hill_paused or target_mps <= 5.0 or lower < 3.0 or delta_mps <= 0 or
                        lead_relevant or stop_context)
@@ -231,7 +297,16 @@ class CoastOwner:
           self.coasting = True
       if available and self.coasting:
         extra = self.tuning.glide_extra if self.tuning is not None else 0.0
-        accel_target = min(glide_accel(speed_mps, pitch) - extra, GLIDE_SET_SPEED_GAIN * (target_mps - speed_mps))
+        glide = glide_accel(speed_mps, pitch)
+        if self.tuning is not None and self.tuning.lift:
+          # the lift: no push at all until the engine has stopped (without a reading: as long as a slow stop takes),
+          # then the feather for the rest of this glide, whatever the engine does
+          self.lift_done |= self.engine_on is False or (self.engine_on is None and self.glide_s >= ENGINE_STOP_SLOW_S)
+          if not self.lift_done:
+            grade = G * math.sin(pitch) if type(pitch) in (int, float) and math.isfinite(pitch) else 0.0
+            glide = min(glide, regen_glide_accel(speed_mps) - grade)
+          self.glide_s += DT
+        accel_target = min(glide - extra, GLIDE_SET_SPEED_GAIN * (target_mps - speed_mps))
       elif available and speed_mps >= lower - PULSE_ENTRY_MARGIN:
         pulsing = True
         scale = self.tuning.pulse_scale if self.tuning is not None else 1.0
@@ -239,6 +314,9 @@ class CoastOwner:
       if accel_target is not None and self.last_target is not None:
         step = TRANSITION_JERK * DT
         accel_target = min(max(accel_target, self.last_target - step), self.last_target + step)
+    if not (self.pulse_glide and self.coasting):
+      self.glide_s, self.lift_done = 0.0, False
+      self.ev_bottom, self.ev_lost = None, False
     self.last_target = accel_target
     if self.force_coast:
       return CoastPlan(True, -0.6, None, self.coasting, band_top_mps=band[0], band_bottom_mps=band[1],
@@ -342,6 +420,7 @@ class CoastRuntime:
                              gas=bool(state.gasPressed), brake=bool(state.brakePressed), speed_mps=float(state.vEgo),
                              target_mps=target_mps / ratio,
                              delta_mps=min(delta * (1 / 3.6 if units == b"1" else 0.44704), MAX_BAND_MPS) / ratio,
+                             max_delta_mps=MAX_BAND_MPS / ratio,
                              pitch=pitch, lead_relevant=lead_relevant, stop_context=bool(stop_context or self.conditional_stop))
     self._log_decision(float(state.vEgo))
     return plan
