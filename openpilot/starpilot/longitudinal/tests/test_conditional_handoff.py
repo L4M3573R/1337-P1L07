@@ -53,6 +53,8 @@ class ConditionalHandoffTests(unittest.TestCase):
     self.cp = CarInterface.get_non_essential_params(CAR.HYUNDAI_IONIQ_6)
     self.cp.openpilotLongitudinalControl = True
     self.sm = Frame()
+    # Upstream 87d963b0f3 made an unsaved document select Stock; these tests are about a saved CEM owner.
+    self.save(ModeChoice.CEM)
     self.host.settings.refresh(NOW)
 
   def key(self, now=NOW, drive=DRIVE):

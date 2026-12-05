@@ -162,6 +162,8 @@ class ModelRenderer(PathMarkers, ModelGeometry, Widget):
 
     self._update_markers(sm, scene_available=available)
 
+    if getattr(self, '_paint', True):
+      self._draw_blind_spot_lanes(offset=self._draw_offset())
     if active:
       self._disengaged_path_alpha.x = 0.0
       self._draw_lane_lines()

@@ -4,7 +4,7 @@ import json
 
 from openpilot.starpilot.diagnostics import features, traced
 from openpilot.starpilot.diagnostics.features import ChangeLog, log_error, log_event
-from openpilot.starpilot.longitudinal.force_stop import ForceStop, vehicle_tune
+from openpilot.starpilot.longitudinal.enhanced_stop import EnhancedStop, vehicle_tune
 from openpilot.starpilot.longitudinal.tests.test_force_stop import frame
 
 
@@ -93,7 +93,7 @@ def test_error_lines_carry_the_traceback_tail_and_skip_decision_events():
 
 def test_force_stop_says_what_it_follows_or_what_holds_it_back():
   tune = vehicle_tune('HYUNDAI_ELANTRA_HEV_2024')
-  owner = ForceStop()
+  owner = EnhancedStop()
   owner.step(frame(0), tune)
   assert owner.decision['path'] == 'light' and owner.decision['light']
   for tick in range(1, 60):
@@ -105,12 +105,12 @@ def test_force_stop_says_what_it_follows_or_what_holds_it_back():
            'light too far (model horizon over 100 m)': {'horizon_m': 150.},
            'perception unavailable': {'perception_available': False}}
   for expected, change in cases.items():
-    owner = ForceStop()
+    owner = EnhancedStop()
     owner.step(frame(0, **change), tune)
     assert owner.decision['path'] in ('none', 'slowing toward a light'), (change, owner.decision)
     assert owner.decision['blocked_by'] == expected and not owner.forcing, (change, owner.decision)
 
-  owner = ForceStop()
+  owner = EnhancedStop()
   owner.step(frame(0, light=False), tune)
   assert owner.decision == {'path': 'none', 'blocked_by': '', 'light': False, 'sign': False}
   owner.step(frame(1, enabled=False), tune)

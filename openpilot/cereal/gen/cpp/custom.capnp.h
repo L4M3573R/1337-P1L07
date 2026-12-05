@@ -4385,6 +4385,8 @@ public:
 
   inline bool getCemStopCommitted() const;
 
+  inline float getExtraBoostMps2() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -4485,6 +4487,9 @@ public:
 
   inline bool getCemStopCommitted();
   inline void setCemStopCommitted(bool value);
+
+  inline float getExtraBoostMps2();
+  inline void setExtraBoostMps2(float value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -19661,6 +19666,20 @@ inline bool StarPilotLongitudinalPlan::Builder::getCemStopCommitted() {
 inline void StarPilotLongitudinalPlan::Builder::setCemStopCommitted(bool value) {
   _builder.setDataField<bool>(
       ::capnp::bounded<48>() * ::capnp::ELEMENTS, value);
+}
+
+inline float StarPilotLongitudinalPlan::Reader::getExtraBoostMps2() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<17>() * ::capnp::ELEMENTS);
+}
+
+inline float StarPilotLongitudinalPlan::Builder::getExtraBoostMps2() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<17>() * ::capnp::ELEMENTS);
+}
+inline void StarPilotLongitudinalPlan::Builder::setExtraBoostMps2(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<17>() * ::capnp::ELEMENTS, value);
 }
 
 inline bool SlcState::Reader::hasSlotId() const {

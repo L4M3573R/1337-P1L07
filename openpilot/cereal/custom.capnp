@@ -300,6 +300,8 @@ struct StarPilotLongitudinalPlan @0xda96579883444c35 {
   cemLightFilter @21 :Float32;
   cemStopCommitted @22 :Bool;
 
+  extraBoostMps2 @23 :Float32;  # upstream added it as @9 (2026-12-05 merge moved it past the 1337 fields)
+
   enum PulseGlidePhase {
     off @0;  # disabled, or unavailable (lead, stop, hill, below the band)
     pulse @1;
