@@ -48,6 +48,9 @@ need native libraries) and pass when run directly with the venv:
   added `+ volkswagen_tau` to modeld's `lat_delay` line without updating this AST test (fails on pristine Dom, 2026-11-16)
 - `selfdrive/controls/tests/test_conditional_runtime_loop.py::...test_automatic_chill_ignores_retired_slc_modes_but_keeps_native_radar_veto`
   ('no_trigger' != 'ccm_speed'): fails on pristine Dom too (2026-11-16)
+- `opendbc/safety/tests/misra/test_mutation.py`: since upstream 12-03 (a6bb0a2d4f, CAN-FD ADAS interceptor) cppcheck flags
+  `interceptor_long_requested` in `hyundai_canfd.h` as always false (non-debug build); the file is upstream's unchanged
+  and CAN-FD only (not the Elantra's classic Hyundai mode). The baseline lint fails, so every mutation reads as failing (2026-12-05)
 - `scripts/check_1337.py --tests` runs through `toolbox run -c op-ubuntu`, which only the laptop has; on the PC run the
   feature tests with `./dev pytest` directly (2026-11-16)
 

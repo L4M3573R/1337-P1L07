@@ -41,6 +41,9 @@ def renderer():
   view = object.__new__(ModelRenderer)
   view._car_space_transform = np.array([[580, -480, 0], [400, 0, -480], [1, 0, 0]], dtype=np.float32)
   view._clip_region = SimpleNamespace(x=-500, y=-500, width=2160, height=1800)
+  # Upstream's 12-04 border work draws relative to the widget rect and reads road_style (both set in __init__).
+  view._rect = SimpleNamespace(x=0.0, y=0.0, width=1160.0, height=800.0)
+  view.road_style = {}
   return view
 
 
@@ -244,6 +247,7 @@ def test_large_render_updates_markers_every_frame_and_keeps_lane_invalidation(re
   view = object.__new__(LargeModelRenderer)
   view._path = ModelPoints(raw_points=np.array([[10, 0, 0]], dtype=np.float32))
   view._longitudinal_control = True
+  view.road_style = {}
   view._update_model = Mock()
   view._update_raw_points = Mock()
   view._update_markers = Mock()
