@@ -117,6 +117,16 @@ PHONE_STATUS_SERVICE, VENDOR_SERVICE = 10, 12  # ServiceDiscoveryResponse channe
 SHUTDOWN_REASONS = {1: "user_selection", 2: "device_switch", 3: "not_supported", 4: "not_currently_supported", 5: "probe_supported"}
 
 
+# Certificate alone, with the Google root, or with the root while asking for the car's like a phone; some cars refuse the first.
+TLS_STYLES = ("leaf", "chain", "request")
+CAR_CERT_ALERTS = frozenset({"SSLV3_ALERT_CERTIFICATE_UNKNOWN", "SSLV3_ALERT_BAD_CERTIFICATE", "TLSV1_ALERT_UNKNOWN_CA",
+                             "SSLV3_ALERT_UNSUPPORTED_CERTIFICATE"})
+
+
+def next_tls_style(style: str) -> str:
+  return TLS_STYLES[(TLS_STYLES.index(style) + 1) % len(TLS_STYLES)]
+
+
 class AuthenticationRejected(ValueError):
   pass
 
@@ -319,7 +329,7 @@ class Session:
 
   def __init__(self, peer, cert: str, key: str, log: Callable[..., None] | None = None, ca: str | None = None, *,
                receive_timeout: float = 3.0, send_timeout: float = 3.0, handshake_timeout: float = 15.0,
-               version_wait: float | None = None):
+               version_wait: float | None = None, root: str | None = None, tls_style: str = "leaf"):
     self.peer = peer
     self._log = log
     self.receive_timeout = self._timeout(receive_timeout)
@@ -336,9 +346,14 @@ class Session:
     context.maximum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cert, key)
     self.peer_verification_enabled = ca is not None
+    self.tls_style = "verify" if ca is not None else tls_style if root and tls_style in TLS_STYLES else "leaf"
     if ca is not None:
       context.load_verify_locations(cafile=ca)
       context.verify_mode = ssl.CERT_REQUIRED
+    elif self.tls_style != "leaf":
+      context.load_verify_locations(cafile=root)  # OpenSSL then sends the root after the certificate
+      if self.tls_style == "request":
+        context.verify_mode = ssl.CERT_OPTIONAL
     self.tls = context.wrap_bio(self.incoming, self.outgoing, server_side=True)
     self.fragments: dict[int, tuple[int, int, bytearray]] = {}
     self.bytes_sent = 0
@@ -531,7 +546,8 @@ class Session:
         pass
       except ssl.SSLError as error:
         # e.g. NO_SHARED_CIPHER from an old head-unit TLS stack, or a certificate the root does not verify
-        self.event("tls_failed", reason=error.reason or "", library=error.library or "", error=str(error)[:200])
+        self.event("tls_failed", reason=error.reason or "", library=error.library or "", error=str(error)[:200],
+                   style=self.tls_style)
         raise
       response = self.outgoing.read()
       if response:
@@ -540,7 +556,7 @@ class Session:
         break
     cipher = self.tls.cipher()
     assert cipher is not None
-    self.event("tls_established", version=self.tls.version(), cipher=cipher[0])
+    self.event("tls_established", version=self.tls.version(), cipher=cipher[0], style=self.tls_style)
     if self.peer_verification_enabled:
       peer_cert = self.tls.getpeercert() or {}
       organizations = [value for rdn in peer_cert.get("subject", ()) for name, value in rdn if name == "organizationName"]
@@ -705,6 +721,8 @@ class ProjectionSession(Session):
   nav = None
   grace_frame: float | None = None  # send time of the frame whose late ack is being waited out
   grace_focus_lost = False
+  phone_focus = False  # stop video on focus loss and ask for the screen back on touch (unofficial dongle profile)
+  focus_reclaimed = False
 
   # Replaced by the supervisor: whether the comma's other Wi-Fi joined or roamed in the last few seconds.
   radio_change: Callable[..., bool] = staticmethod(lambda: False)
@@ -1035,19 +1053,21 @@ class ProjectionSession(Session):
         self.input_events += 1
         mapped = []
         disposition = "no_mapper" if self.touch is None else "unfocused" if not self.focused else "no_touch_event"
+        if not self.focused and self.phone_focus and self.media_started and not self.focus_reclaimed:
+          # The car shows Android Auto again without granting focus
+          self.focus_reclaimed = True
+          self.event("focus_reclaim", after_s=round(time.monotonic() - self.focus_changed_at, 1) if self.focus_changed_at else None)
+          self.request_projection()
         if self.touch is not None and self.focused:
           try:
-            switched, calibrating = self.touch.units_switched, self.touch.calibrating
+            calibrating = self.touch.calibrating
             mapped = self.touch.decode(data)
-            units = "touchscreen" if self.touch.units_switched and not switched else \
-              self.touch.calibrated if calibrating and not self.touch.calibrating else None
-            if units is not None:
-              self.event("touch_units_switched" if switched != self.touch.units_switched else "touch_setup_done",
-                         channel=channel, units=units, key=self.touch.key)
+            if calibrating and not self.touch.calibrating:
+              units = self.touch.calibrated
+              self.event("touch_setup_done", channel=channel, units=units, key=self.touch.key)
               if self.on_touch_units is not None:
                 self.on_touch_units(self.touch.key, units)
-              if calibrating:
-                mapped = [TouchEvent("setup", 0.0, 1.0)]  # setup done: show the confirmation
+              mapped = [TouchEvent("setup", 0.0, 1.0)]  # setup done: show the confirmation
             self.touch_events.extend(mapped)
             if mapped:
               disposition = "queued"
@@ -1111,6 +1131,10 @@ class ProjectionSession(Session):
       self.grace_focus_lost = True  # the car gave up on the stalled video: reconnect rather than wait unfocused
     if was_focused and not self.focused and self.touch is not None:
       self.touch_events.extend(self.touch.reset())
+    if was_focused and not self.focused and self.phone_focus and self.mode is not None:
+      self.focus_reclaimed = False
+      self.send(self.mode.channel, AV_STOP_INDICATION)
+      self.event("video_stopped", session=self.session_id)
     if self.focused and not was_focused:
       assert self.mode is not None
       if self.media_started:

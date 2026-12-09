@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from openpilot.starpilot.ui.raylib import rl
+from openpilot.starpilot.ui.raylib import draw_circle_gradient_legacy, rl
 
 from opendbc.car.structs import car
 from openpilot.system.ui.lib.frame_filter import FrameFilter
@@ -37,30 +37,6 @@ def _line(x1: float, y1: float, x2: float, y2: float, color: rl.Color, width: fl
   # The native primitive uses the same active GL transform as the Python API.
   # Keep geometry in logical coordinates and pass the current color every draw.
   rl.draw_line_ex(*_line_points(x1, y1, x2, y2), width, color)
-
-
-def _curve_center(t: float) -> tuple[float, float]:
-  points = ((-2, 24), (-3, 9), (-1, -9), (4, -24))
-  u = 1 - t
-  x = u**3 * points[0][0] + 3 * u**2 * t * points[1][0] + 3 * u * t**2 * points[2][0] + t**3 * points[3][0]
-  y = u**3 * points[0][1] + 3 * u**2 * t * points[1][1] + 3 * u * t**2 * points[2][1] + t**3 * points[3][1]
-  return x, y
-
-
-_CURVE_DASHES = tuple((_curve_center(start), _curve_center(end))
-                      for start, end in ((0.18, 0.28), (0.39, 0.50), (0.61, 0.72)))
-
-
-def draw_curve_road_icon(rect: rl.Rectangle) -> None:
-  cx, cy = rect.x + rect.width / 2, rect.y + rect.height / 2
-  blue = rl.Color(112, 192, 216, 255)
-  def point(x: float, y: float) -> rl.Vector2:
-    return rl.Vector2(cx + x, cy + y)
-  for x in (-18, 14):
-    rl.draw_spline_segment_bezier_cubic(point(x, 24), point(x - 1, 9),
-                                        point(x + 1, -9), point(x + 6, -24), 3, rl.WHITE)
-  for start, end in _CURVE_DASHES:
-    _line(cx + start[0], cy + start[1], cx + end[0], cy + end[1], blue, 4)
 
 
 def draw_stop_light_icon(rect: rl.Rectangle) -> None:
@@ -172,7 +148,7 @@ class CompactHudRenderer:
       try:
         rl.draw_circle_gradient(rl.Vector2(81 + mx, 81 + my), 81, shadow, rl.BLANK)
       except (RuntimeError, TypeError):
-        rl.draw_circle_gradient(int(81 + mx), int(81 + my), 81, shadow, rl.BLANK)
+        draw_circle_gradient_legacy(int(81 + mx), int(81 + my), 81, shadow, rl.BLANK)
       red, green, blue, alpha = rgba(state.customization, "text", "compact", "max_speed")
       color = rl.Color(red, green, blue, int(alpha * 0.9 * set_speed_alpha))
       speed_size = 112
@@ -197,6 +173,7 @@ class CompactHudRenderer:
     if ((state.alert.size == AlertSize.NONE or steer_warning) and wheel_alpha > 1 and
         placement(state.customization, "compact", "steering_wheel")["enabled"]):
       self.prepare()
+      assert self._wheel is not None
       size, _ = widget_size(state.customization, "compact", "steering_wheel")
       source = rl.Rectangle(0, 0, 50, 50)
       dest = rl.Rectangle(pos["x"] + size / 2, pos["y"] + size / 2 + wheel_y, size, size)
@@ -253,7 +230,7 @@ class MiciSidebarWidgets:
     self.fonts = fonts
     self.personality = PersonalityWidget(fonts)
     self._confidence_filter = FrameFilter(-0.5, 0.5)
-    self._cue = self._cue_start = self._moon = None
+    self._cue = self._cue_start = self._moon = self._curve_texture = None
     self._ball_key = self._ball_start = self._ball_bottom = None
     self._confidence_drive_frame: int | None = None
     self._confidence_stamp_ns: int | None = None
@@ -366,12 +343,15 @@ class MiciSidebarWidgets:
   def _gibbous_icon(self, rect: rl.Rectangle) -> None:
     if self._moon is None:
       self._moon = rl.load_texture(str(Path(__file__).with_name('assets') / 'waxing_gibbous.png'))
-    rl.draw_texture(self._moon, int(rect.x + rect.width/2 - 20), int(rect.y + rect.height/2 - 20), rl.WHITE)
+    rl.draw_texture_ex(self._moon, rl.Vector2(int(rect.x + rect.width/2 - 20), int(rect.y + rect.height/2 - 20)), 0., 1., rl.WHITE)
 
   def close(self):
     if self._moon is not None and rl.is_window_ready():
       rl.unload_texture(self._moon)
     self._moon = None
+    if self._curve_texture is not None and rl.is_window_ready():
+      rl.unload_texture(self._curve_texture)
+    self._curve_texture = None
 
   def _confidence_ball(self, rect: rl.Rectangle, state: OnroadState) -> None:
     radius = 18
@@ -412,7 +392,11 @@ class MiciSidebarWidgets:
     draw_moon(rl.Rectangle(rect.x + rect.width / 2 - 21, rect.y + rect.height / 2 - 21, 42, 42))
 
   def _curve_icon(self, rect: rl.Rectangle) -> None:
-    draw_curve_road_icon(rect)
+    if self._curve_texture is None:
+      self._curve_texture = rl.load_texture(str(Path(__file__).with_name('assets') / 'curve_road.png'))
+    origin = rl.Vector2(int(rect.x + (rect.width - self._curve_texture.width) / 2),
+                        int(rect.y + (rect.height - self._curve_texture.height) / 2))
+    rl.draw_texture_ex(self._curve_texture, origin, 0., 1., rl.WHITE)
 
   def _lead_icon(self, rect: rl.Rectangle) -> None:
     draw_lead_icon(rect)

@@ -202,7 +202,7 @@ def test_radar_only_reuses_lane_geometry_without_changing_path_filters_or_clip(r
     np.testing.assert_array_equal(line.projected_points, expected.projected_points)
   np.testing.assert_array_equal(renderer._path.projected_points, reference._path.projected_points)
   assert renderer._path.projected_points.shape != old_path.shape
-  filter_updates = 2 if renderer_class is ModelRenderer else 0
+  filter_updates = 0  # upstream 44286de23a dropped the acceleration filters from the comma four renderer too
   for name in ("_acceleration_x_filter", "_acceleration_x_filter2"):
     current, expected = getattr(renderer, name), getattr(reference, name)
     assert isinstance(current, Mock) and isinstance(expected, Mock)

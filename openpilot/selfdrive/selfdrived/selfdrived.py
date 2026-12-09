@@ -13,6 +13,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
 from opendbc.car.structs import car
 from opendbc.car.hyundai.ev6_aol import qualified as ev6_aol_qualified
+from opendbc.car.hyundai.non_scc_aol import early_kona_ev_label_profile
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.car.honda.stock_aol import qualified as honda_aol_qualified, temporary_restriction as honda_temporary_restriction
 from openpilot.cereal.visionipc import VisionStreamType
@@ -31,7 +32,7 @@ from openpilot.selfdrive.selfdrived.events import Events, ET, Alert, EngagementA
 from openpilot.selfdrive.selfdrived.bookmarks import BookmarkCounter
 from openpilot.starpilot.bookmark_state import BookmarkCheckpoint
 from openpilot.starpilot.longitudinal.enhanced_stop_alert import HoldAlertState, EVENT_TYPE as FORCE_STOP_HOLD
-from openpilot.selfdrive.selfdrived.helpers import (ExcessiveActuationCheck, jetlink_in_control, jetlink_lost_alert, throttled_param,
+from openpilot.selfdrive.selfdrived.helpers import (ExcessiveActuationCheck, jetlink_in_control, jetlink_lost_alert,
                                                     update_big_model_status, update_jetlink_swaps)
 from openpilot.starpilot.models import jetlink_adapter
 from openpilot.system.manager.process_health import driving_process_failures
@@ -44,7 +45,8 @@ from openpilot.starpilot.car.gm.steering_companion import SteeringCompanion
 from openpilot.starpilot.car.hyundai.aol import qualified_ioniq6
 from opendbc.car.gm.values import CAR as GM_CAR
 from opendbc.car.subaru.values import CAR as SUBARU_CAR, FROGGER_ANGLE_SIBLINGS
-from opendbc.car.gm.values import (GMFlags, bolt_pedal_in_drive_requires_low, is_bolt_euv_longitudinal, is_ordinary_ascm_profile,
+from opendbc.car.gm.values import (GMFlags, NO_ACC_BOLT_CAR, bolt_pedal_in_drive_requires_low, is_bolt_euv_longitudinal,
+                                  is_bolt_pedal_profile, is_ordinary_ascm_profile,
                                   is_ordinary_camera_profile, is_ordinary_sdgm_profile, is_volt_ascm_longitudinal, malibu_hybrid_profile)
 from openpilot.starpilot.aol.intent import read_settings
 from openpilot.starpilot.aol.intent_companion import IntentCompanion
@@ -69,6 +71,7 @@ from openpilot.starpilot.lateral.low_speed_advisory import LowSpeedAdvisory, adv
 from openpilot.starpilot.lateral.lane_change_status_wire import alert_wording, decode as decode_lane_status, fresh_for_model
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
 
+from openpilot.starpilot.car.toyota.gap_personality import admitted_personality, enabled as dashboard_gap_enabled
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware import HARDWARE
 
@@ -92,7 +95,6 @@ MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
 HKG_ANGLE_LIMIT_WARNING_DEG = 176.0
 HKG_ANGLE_LIMIT_WARNING_NS = 200_000_000
-
 
 class SelfdriveD:
   def __init__(self, CP=None):
@@ -165,6 +167,7 @@ class SelfdriveD:
     self.calibrated_pose: Pose | None = None
     self.excessive_actuation_check = ExcessiveActuationCheck()
     self.excessive_actuation = self.params.get("Offroad_ExcessiveActuation") is not None
+    self._refresh_chestnut_status()
     self.big_model_loading = False
     self.big_model_active = False
     self.big_model_chestnut = False
@@ -247,6 +250,8 @@ class SelfdriveD:
     self.active = False
     self.mismatch_counter = 0
     self.cruise_mismatch_counter = 0
+    self.kona_label_pedal_guard = early_kona_ev_label_profile(self.CP)
+    self.kona_factory_pedal_override = False
     self.last_steering_pressed_frame = 0
     self.hkg_angle_steering = bool(self.CP.brand == 'hyundai' and not self.CP.notCar and
       self.CP.steerControlType == car.CarParams.SteerControlType.angle and
@@ -259,7 +264,9 @@ class SelfdriveD:
     self.not_running_prev = None
     self.experimental_mode = False
     self.requested_experimental_mode = False
-    self.personality = self.params.get("LongitudinalPersonality", return_default=True)
+    self.personality = self._personality_param = self.params.get("LongitudinalPersonality", return_default=True)
+    self.toyota_dashboard_gap = dashboard_gap_enabled(self.CP, self.params)
+    self.toyota_dashboard_personality = None
     self.recalibrating_seen = False
     self.dm_lockout_set = False
     self.dm_uncertain_alerted = False
@@ -360,6 +367,12 @@ class SelfdriveD:
     if not self.CP.pcmCruise and CS.vCruise > 250 and resume_pressed:
       self.events.add(EventName.resumeBlocked)
 
+    kona_pedal_guard = getattr(self, 'kona_label_pedal_guard', False)
+    if kona_pedal_guard:
+      self.kona_factory_pedal_override = bool(CS.canValid and not CS.canTimeout and CS.cruiseState.enabled and (
+        self.kona_factory_pedal_override or
+        (self.enabled or not previous.cruiseState.enabled) and (CS.gasPressed or CS.brakePressed)))
+
     # Add car events, ignore if CAN isn't valid
     if CS.canValid:
       car_events = self.car_events.update(CS, previous, self.sm['carControl']).to_msg()
@@ -386,11 +399,19 @@ class SelfdriveD:
           self.events.add(EventName.pcmEnable)
 
       # Disable on rising edge of accelerator or brake. Also disable on brake when speed > 0
-      if (CS.gasPressed and not previous.gasPressed and self.disengage_on_accelerator) or \
+      disengage_on_gas = self.disengage_on_accelerator or (kona_pedal_guard and CS.cruiseState.enabled)
+      if (CS.gasPressed and not previous.gasPressed and disengage_on_gas) or \
         (CS.brakePressed and (not previous.brakePressed or not CS.standstill)) or \
         (CS.regenBraking and (not previous.regenBraking or not CS.standstill)):
         self.events.add(EventName.pedalPressed)
 
+  def _update_cruise_mismatch_event(self, CS):
+    # Check for mismatch between openpilot and car's PCM
+    cruise_mismatch = (CS.cruiseState.enabled and (not self.enabled or not self.CP.pcmCruise) and
+                       not getattr(self, 'kona_factory_pedal_override', False))
+    self.cruise_mismatch_counter = self.cruise_mismatch_counter + 1 if cruise_mismatch else 0
+    if self.cruise_mismatch_counter > int(6. / DT_CTRL):
+      self.events.add(EventName.cruiseMismatch)
 
   def _update_bookmarks(self):
     # Run before initialization/dashcam early returns and independently of UI rendering.
@@ -433,7 +454,7 @@ class SelfdriveD:
       self.events.add(EventName.joystickDebug)
       self.startup_event = None
 
-    loading = throttled_param(self, "ChestnutLoading", self.params.get_bool)
+    loading = self.chestnut_loading
     if self.big_model_loading and not loading:
       self.big_model_ready_t = time.monotonic()
     self.big_model_loading = loading
@@ -480,6 +501,10 @@ class SelfdriveD:
       if self.sm['driverMonitoringState'].lockout or self.sm['driverMonitoringState'].alwaysOnLockout:
         self.events.add(EventName.tooDistracted)
       # Alerts
+      if self.sm.updated['driverMonitoringState'] and self.sm.valid['driverMonitoringState'] and \
+         self.sm['driverMonitoringState'].visionPolicyState.alwaysOnSleep.warning and \
+         self.sm['driverMonitoringState'].alertLevel == AlertLevel.none:
+        self.events.add(EventName.sleepWarning)
       vision_dm = self.sm['driverMonitoringState'].activePolicy == MonitoringPolicy.vision
       if self.sm['driverMonitoringState'].alertLevel == AlertLevel.one:
         self.events.add(EventName.driverDistracted1 if vision_dm else EventName.driverUnresponsive1)
@@ -733,11 +758,7 @@ class SelfdriveD:
       self.events.add(EventName.sensorDataInvalid)
 
     if not REPLAY:
-      # Check for mismatch between openpilot and car's PCM
-      cruise_mismatch = CS.cruiseState.enabled and (not self.enabled or not self.CP.pcmCruise)
-      self.cruise_mismatch_counter = self.cruise_mismatch_counter + 1 if cruise_mismatch else 0
-      if self.cruise_mismatch_counter > int(6. / DT_CTRL):
-        self.events.add(EventName.cruiseMismatch)
+      self._update_cruise_mismatch_event(CS)
 
     # Send a "steering required alert" if saturation count has reached the limit
     if CS.steeringPressed:
@@ -778,14 +799,24 @@ class SelfdriveD:
       if self.sm['modelV2'].frameDropPerc > 1 and not big_model_settling:
         self.events.add(EventName.modeldLagging)
 
-    # Decrement personality on distance button press
-    if self.CP.openpilotLongitudinalControl:
+    if getattr(self, 'toyota_dashboard_gap', False):
+      self.update_toyota_dash_personality()
+    elif self.CP.openpilotLongitudinalControl:
       for sample, _ in samples:
         if any(not be.pressed and be.type == ButtonType.gapAdjustCruise for be in sample.buttonEvents):
           self.personality = (self.personality - 1) % 3
           self.params.put('LongitudinalPersonality', self.personality)
           self.events.add(EventName.personalityChanged)
 
+
+  def update_toyota_dash_personality(self):
+    now_ns = self.aol_car_state_log_ns if REPLAY else time.monotonic_ns()
+    personality = admitted_personality(self.sm, self.aol_car_state_log_ns, now_ns)
+    if personality is not None and personality != self.toyota_dashboard_personality:
+      if self.toyota_dashboard_personality is not None:
+        self.events.add(EventName.personalityChanged)
+      self.personality = self.toyota_dashboard_personality = personality
+      self.params.put('LongitudinalPersonality', personality)
 
   def data_sample(self):
     self.car_state_retained_source_ns = self.aol_car_state_log_ns
@@ -913,6 +944,12 @@ class SelfdriveD:
             qualified_toyota(self.CP, marked_only=True) or qualified_mazda(self.CP, marked_only=True) or
             self.ford_source_deadline_supported())
 
+  def held_bolt_paddle(self, CS):
+    previous = self.CS_prev
+    return (CS.regenBraking and previous.regenBraking and not CS.brakePressed and not previous.brakePressed and
+            not CS.gasPressed and not previous.gasPressed and not CS.buttonEvents and not previous.buttonEvents and
+            self.CP.carFingerprint in NO_ACC_BOLT_CAR and is_bolt_pedal_profile(self.CP))
+
   def held_axis_override_wait(self, CS, proof, now_ns, *, fresh_successor=False, fresh_mqb_brake=False):
     """Recognize an already applied override; never admit a new physical edge."""
     if (proof is None or not (fresh_mqb_brake or qualified_ioniq6(self.CP) or qualified_gm(self.CP) or
@@ -925,7 +962,7 @@ class SelfdriveD:
     previous = self.CS_prev
     # A missed socket read may retain only the original healthy receipt. This
     # recognizes an already-held override; the caller still checks its expiry.
-    retained_valid = bool((self.CP.brand == 'hyundai' or self.ford_source_deadline_supported()) and
+    retained_valid = bool((self.CP.brand == 'hyundai' or self.ford_source_deadline_supported() or self.held_bolt_paddle(CS)) and
       getattr(self, 'aol_expired_healthy_source', False) and not getattr(self, 'car_state_queue_invalid', False) and
       getattr(self, 'car_state_retained_valid', False) and getattr(self, 'car_state_retained_source_ns', 0) == proof[1])
     samples = getattr(self, 'car_state_samples', ()) or ((CS, self.conditional_car_state_valid or retained_valid),)
@@ -1086,7 +1123,7 @@ class SelfdriveD:
         now_ns - selected_stamp > INTENT_MAX_AGE_NS and
         not (getattr(self, 'aol_event_input_reconcile', False) and getattr(self, 'aol_event_input_wait_attempted', False))):
       self.aol_event_input_wait_attempted = True
-      wait_until_ns = now_ns + self.event_input_wait_ns(CS, now_ns)
+      wait_until_ns = now_ns + self.event_input_wait_ns(CS, now_ns, final_held_override=self.held_bolt_paddle(CS))
       poller = getattr(self, 'car_state_poller', None)
       # Validation itself can consume the remaining lease. Never poll from its
       # earlier clock; the original absolute deadline still bounds this wait.
@@ -1127,8 +1164,14 @@ class SelfdriveD:
     source_valid = self.conditional_car_state_valid
     from openpilot.starpilot.car.hyundai.aol import source_deadline_supported
     from openpilot.starpilot.car.toyota.aol import qualified as qualified_toyota
+    held_bolt_paddle = self.held_bolt_paddle(CS)
+    events_changed = self.events.names != self.events_prev
+    if events_changed and held_bolt_paddle:
+      # Lane-change prompts are advisory and do not change steering authority.
+      prompts = (EventName.preLaneChangeLeft, EventName.preLaneChangeRight)
+      events_changed = [e for e in self.events.names if e not in prompts] != [e for e in self.events_prev if e not in prompts]
     if ((source_deadline_supported(self.CP) or qualified_toyota(self.CP, marked_only=True) or
-         self.ford_source_deadline_supported()) and
+         self.ford_source_deadline_supported() or held_bolt_paddle) and
         source == 0 and not source_valid and
         getattr(self, 'aol_expired_healthy_source', False) and
         not getattr(self, 'car_state_samples', ()) and not getattr(self, 'car_state_queue_invalid', False) and
@@ -1147,7 +1190,7 @@ class SelfdriveD:
         (self.state_machine.soft_disable_timer != 0 and not (
           self.state_machine.state == log.SelfdriveState.OpenpilotState.disabled and
           not self.enabled and not self.active and getattr(self, 'aol_availability_long_inhibit', False) and
-          proof[6] and not proof[7] and proof[8] and not proof[9])) or self.events.names != self.events_prev or
+          proof[6] and not proof[7] and proof[8] and not proof[9])) or events_changed or
         CS.buttonEvents or any(sample.buttonEvents for sample, _ in getattr(self, 'car_state_samples', ())) or
         any(self.events.contains(kind) for kind in (ET.ENABLE, ET.SOFT_DISABLE, ET.IMMEDIATE_DISABLE)) or
         (self.aol_axis_decision.lateral_active, self.aol_axis_decision.longitudinal_active) != (proof[8], proof[9])):
@@ -2630,8 +2673,13 @@ class SelfdriveD:
       _, (baseline, readable), (safe, safe_readable) = read_mode_sources(self.params, wait=True)
       self.requested_experimental_mode = experimental_requested(baseline, readable, safe, safe_readable, self.CP)
 
+  def _refresh_chestnut_status(self) -> None:
+    self.chestnut_loading = self.params.get_bool("ChestnutLoading")
+    self.chestnut_active = self.params.get("ChestnutActive")
+
   def params_thread(self, evt):
     while not evt.is_set():
+      self._refresh_chestnut_status()
       self.is_metric = self.params.get_bool("IsMetric")
       if self.aol_replay:
         self.aol_settings = read_settings(self.params)
@@ -2644,7 +2692,9 @@ class SelfdriveD:
       self.departure_alert_settings = (self.params.get_bool("GreenLightAlert"), self.params.get_bool("LeadDepartingAlert"))
       self.nostalgia_enabled = nostalgia_saved_enabled(self.params)
       self.refresh_saved_driving_mode(time.monotonic_ns())
-      self.personality = self.params.get("LongitudinalPersonality", return_default=True)
+      personality = self.params.get("LongitudinalPersonality", return_default=True)
+      if not self.toyota_dashboard_gap and personality != self._personality_param:
+        self.personality = self._personality_param = personality
       time.sleep(0.1)
 
   def run(self):

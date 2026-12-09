@@ -207,7 +207,7 @@ int main() {
     auto chrysler = status();
     chrysler.safety_mode = 9U;
     chrysler.safety_param = static_cast<uint16_t>(word);
-    assert(aol_capable(chrysler, 9U, VEHICLE_REGISTRY) == ((word == 0U) || (word == 1U) || (word == 4U) || (word == 8U)));
+    assert(aol_capable(chrysler, 9U, VEHICLE_REGISTRY) == ((word == 0U) || (word == 1U) || (word == 4U) || (word == 8U) || (word == 16U) || (word == 24U)));
     chrysler.capability_flags = 0U;
     assert(!aol_capable(chrysler, 9U, VEHICLE_REGISTRY));
   }
@@ -390,11 +390,11 @@ int main() {
     // Elantra Hybrid 2024 camera-SCC LONG: exact words only.
     long_expected |= word == 0x840EU || word == 0x8C0EU;
     bool button_expected = false;
-    for (const uint16_t old_word : {0x1400U, 0x1C00U, 0x1440U, 0x1C40U, 0x1402U, 0x1C02U, 0x1441U, 0x1C41U, 0x1C51U}) {
+    for (const uint16_t old_word : {0x1400U, 0x1C00U, 0x1440U, 0x1C40U, 0x1402U, 0x1C02U, 0x1441U, 0x1C41U, 0x1451U, 0x1C51U}) {
       button_expected |= word == (old_word | 0x20U);
     }
     const bool expected = button_expected || word == 0x2000U || word == 0x2004U || word == 0x2010U || word == 0x2014U || word == 0x0500U || word == 0x0D00U || long_expected || scc_expected || word == 0x1400U || word == 0x1C00U || word == 0x1440U || word == 0x1C40U ||
-                          word == 0x1402U || word == 0x1C02U || word == 0x1441U || word == 0x1C41U || word == 0x1C51U;
+                          word == 0x1402U || word == 0x1C02U || word == 0x1441U || word == 0x1C41U || word == 0x1451U || word == 0x1C51U;
     assert(aol_capable(forte, HYUNDAI_CLASSIC_AOL_PROFILE.mode, VEHICLE_REGISTRY) == expected);
     assert(aol_runtime_enabled(false, forte, VEHICLE_REGISTRY) == expected);
     forte.capability_flags = 0U;
@@ -558,8 +558,7 @@ int main() {
     0x6090U, 0x6092U, 0x6208U, 0x620AU, 0x6228U, 0x622AU, 0x6808U, 0x680AU,
     0x6810U, 0x6812U, 0x6828U, 0x682AU, 0x6890U, 0x6892U, 0x6A08U, 0x6A0AU,
     0x6A28U, 0x6A2AU, 0x7008U, 0x700AU, 0x7010U, 0x7012U, 0x7028U, 0x702AU,
-    0x7090U, 0x7092U, 0x7208U, 0x720AU, 0x7228U, 0x722AU, 0x7809U, 0x7829U,
-    0x7891U,  // 2026 EV6 HDA II (upstream 361fa3cb77 added it to the header, not this list)
+    0x7090U, 0x7092U, 0x7208U, 0x720AU, 0x7228U, 0x722AU, 0x7809U, 0x7829U, 0x7891U,
   };
   constexpr uint16_t sportage_long_words[] = {0x0804U, 0x0806U, 0x080CU, 0x080EU, 0x0814U, 0x0816U,
                                               0x0894U, 0x0896U, 0x0824U, 0x0826U, 0x082CU, 0x082EU};

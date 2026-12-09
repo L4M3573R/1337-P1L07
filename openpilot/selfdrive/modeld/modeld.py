@@ -54,6 +54,7 @@ from openpilot.starpilot.lateral.auto_lane_change import (
 from openpilot.starpilot.lateral.lane_change_status_wire import (
   Direction as StatusDirection, LaneChangeStatus, Phase as StatusPhase, encode_optional as encode_lane_status,
 )
+from openpilot.starpilot.lateral.model_turn_assist import _plan_circle_curvature
 from openpilot.starpilot.models.receipt import ModelReceiptOwner
 from openpilot.starpilot.car.volkswagen.model_smoothing import seconds as volkswagen_smoothing
 from openpilot.starpilot.car.hyundai.model_smoothing import seconds as kona_smoothing
@@ -72,6 +73,7 @@ import uuid
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
+from openpilot.selfdrive.modeld.loop_timing import ModelLoopTiming
 from openpilot.selfdrive.modeld.constants import LAT_SMOOTH_SECONDS, ModelConstants, Plan
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, modeld_pkl_path, load_oob, wait_for_chestnut
 
@@ -109,6 +111,35 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
   return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature),
                                 desiredAcceleration=float(desired_accel),
                                 shouldStop=bool(stop))
+
+
+def creep_turn_correction(model, speed: float, previous: float) -> tuple[float, float]:
+  current = model.action.desiredCurvature
+  if not MIN_LAT_CONTROL_SPEED < speed < 2.5 or not math.isfinite(current) or current == 0.:
+    return 0., 0.
+  xs, ys = model.position.x, model.position.y
+  if len(xs) != len(ys) or not len(xs) or not all(math.isfinite(x) and math.isfinite(y) for x, y in zip(xs, ys, strict=True)):
+    return 0., 0.
+  direction = math.copysign(1., current)
+  support = 0.
+  straight = False
+  if xs[-1] >= 1.5:
+    near = _plan_circle_curvature(xs, ys, 1.)
+    far = _plan_circle_curvature(xs, ys, 1.5)
+    support = min(near * direction, far * direction)
+    straight = max(abs(near), abs(far)) < .01
+  if support < -.015:
+    return 0., 0.
+
+  # Filter only the extra turn request, so fast corrections keep the stock attenuation.
+  weight = min(1., max(0., (support - .015) / .025))
+  gain = (2.5 / max(1., speed)) ** 2 - 1.
+  requested = min(abs(current) * gain, max(0., support - abs(current)), .016) * weight
+  prior = max(0., previous * direction)
+  decay_limit = .0012 if straight else .0006
+  filtered = min(max(smooth_value(requested, prior, .12 if straight else .2), prior - decay_limit), prior + .0006)
+  speed_weight = min(1., (speed - MIN_LAT_CONTROL_SPEED) / .25, (2.5 - speed) / .35)
+  return float(direction * filtered * speed_weight), float(direction * filtered)
 
 
 def drop_chestnut() -> None:
@@ -553,6 +584,7 @@ def main(demo=False):
   # TODO Move smooth seconds to action function
   long_delay = CP.longitudinalActuatorDelay + LONG_SMOOTH_SECONDS
   prev_action = log.ModelDataV2.Action()
+  creep_turn_state = 0.
 
   lane_preferences = LiveLaneChangePolicy(params, now_ns=time.monotonic_ns())
   saved_lane_policy = lane_preferences.applied
@@ -568,8 +600,10 @@ def main(demo=False):
   step_timing = StepTiming(lambda **packet: cloudlog.event("modeld.steps", **packet))
   lane_status_session = uuid.uuid4().hex
   lane_status_sequence = 0
+  loop_timing = ModelLoopTiming(cloudlog.event)
 
   while True:
+    loop_started = time.perf_counter()
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
     while meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
       buf_main = vipc_client_main.recv()
@@ -602,6 +636,7 @@ def main(demo=False):
       buf_extra = buf_main
       meta_extra = meta_main
 
+    received = time.perf_counter()
     sm.update(0)
     turn_models = (model.lateral, model.longitudinal) if isinstance(model, LaboratoryPair) else (model,)
     turn_supported = all(state.npy.get('desire') is not None and state.npy['desire'].shape[-1] == 8 for state in turn_models)
@@ -667,6 +702,7 @@ def main(demo=False):
 
     model.lat_delay = lat_delay
     model.frame_drop_ratio = frame_drop_ratio
+    inference_cpu_start = time.thread_time()
     mt1 = time.perf_counter()
     try:
       send_chestnut = (chestnut_state is not None and
@@ -693,6 +729,7 @@ def main(demo=False):
       run_count = 0
       model_output = None
     mt2 = time.perf_counter()
+    inference_cpu = time.thread_time() - inference_cpu_start
     model_execution_time = mt2 - mt1
     if model_output is not None:
       try:   # timing is a diagnostic: it must never be able to stop the model loop
@@ -708,7 +745,8 @@ def main(demo=False):
         receipt_owner.loaded(small_prepared, ModelVariant.SMALL, model_id=small_model.model_id)
       cloudlog.event("jetlinkHandover", state=HOOKS.state(model), handovers=model.handovers)
 
-    if model_output is not None and vipc_dropped_frames == 0:
+    published = model_output is not None and vipc_dropped_frames == 0
+    if published:
       modelv2_send = messaging.new_message('modelV2')
       drivingdata_send = messaging.new_message('drivingModelData')
       posenet_send = messaging.new_message('cameraOdometry')
@@ -724,6 +762,22 @@ def main(demo=False):
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                      frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, extrinsics_calibration_seen)
       modelv2_send.modelV2.big = model.chestnut
+
+      if MIN_LAT_CONTROL_SPEED < v_ego < 2.5:
+        cs = sm['carState']
+        uses_accel_action = (type(model) is ModelState or
+                             isinstance(model, CatalogModelState) and model.behavior_version in ("v15", "v16"))
+        if (uses_accel_action and 'action' in model_output and
+            modelv2_send.valid and sm.all_checks(['carState', 'carControl']) and sm['carControl'].latActive and
+            cs.canValid and not (cs.canTimeout or cs.standstill or cs.steeringPressed or cs.steeringDisengage or
+                                 cs.steerFaultTemporary or cs.steerFaultPermanent or cs.brakePressed) and
+            cs.gearShifter in (car.CarState.GearShifter.drive, car.CarState.GearShifter.low)):
+          correction, creep_turn_state = creep_turn_correction(modelv2_send.modelV2, v_ego, creep_turn_state)
+          modelv2_send.modelV2.action.desiredCurvature += correction
+        else:
+          creep_turn_state = 0.
+      else:
+        creep_turn_state = 0.
 
       desire_state = modelv2_send.modelV2.meta.desireState
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
@@ -779,6 +833,11 @@ def main(demo=False):
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)
       turn_log.observe(turn_decision(navigation_turn, desire), {'v_ego': round(float(v_ego), 2)})
+    else:
+      creep_turn_state = 0.
+    loop_timing.observe(meta_main.frame_id, meta_extra.frame_id, meta_main.timestamp_eof, vipc_dropped_frames,
+                        published, loop_started, received, mt1, mt2, time.perf_counter(), inference_cpu,
+                        warmed_up=run_count > 10)
     last_vipc_frame_id = meta_main.frame_id
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 from dataclasses import replace
 import math
 
-from opendbc.car.gm.values import CAR as GM, is_bolt_euv_longitudinal
+from opendbc.car.gm.values import CAR as GM, is_bolt_euv_longitudinal, is_bolt_pedal_profile
 from openpilot.starpilot.conditional_mode.curve import frozen_raw_curve
 from openpilot.starpilot.conditional_mode.preferences import CEMOptions, decode_preferences, PreferenceError
 from openpilot.starpilot.conditional_mode.projection import _horizon
@@ -242,6 +242,7 @@ class EnhancedStopRuntime:
                         perception_available=perception_available, sign=dashboard_sign or vision_fresh,
                         dashboard_sign=dashboard_sign, vision_distance_m=vision_distance, always_hold=self.always_hold,
                         acceleration_mps2=float(car.aEgo), actuator_delay_s=float(cp.longitudinalActuatorDelay),
+                        radar_track_id=int(lead.radarTrackId) if lead.present and lead.radar and lead.radarTrackId >= 0 else None,
                         vision_source_ns=int(vision_sign) if vision_fresh else 0,
                         acceleration_ns=int(sm.logMonoTime['carState']), sample_ns=now_ns,
                         moving_preview=bool(perception_available and not model.action.shouldStop and
@@ -257,6 +258,15 @@ class EnhancedStopRuntime:
           model_stop and not (frame.sign or frame.lead_present or frame.tracking_lead or self.policy.sign_confirmed or
                               self.policy.queue_line is not None)):
         offset_ft = 4
+      if (offset_ft == 0 and cp.carFingerprint == GM.CHEVROLET_BOLT_CC_2018_2021 and is_bolt_pedal_profile(cp) and
+          perception_available and not (frame.lead_present or frame.tracking_lead or sm['radarState'].leadTwo.present or
+                                        self.policy.queue_line is not None or self.policy.stop_requested or
+                                        frame.model_should_stop or frame.standstill or frame.pedal_override or frame.resume_requested)):
+        if (self.policy.sign_confirmed and not frame.dashboard_sign and vision_distance is not None and
+            0. < vision_distance <= 30. and horizon < 50.):
+          offset_ft = 8
+        elif model_stop and not (frame.sign or self.policy.sign_confirmed):
+          offset_ft = 4
       self.plan = self.policy.step(frame, tune, offset_ft)
       self.gate = 'active'
       if takeoff_enabled:

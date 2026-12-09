@@ -7,6 +7,7 @@ LICENSE, while the application owns all state and action transport.
 """
 
 from collections.abc import Callable
+from dataclasses import replace
 from functools import cached_property
 from datetime import datetime
 from pathlib import Path
@@ -28,15 +29,17 @@ from openpilot.starpilot.ui.onroad_alerts import AlertRenderer
 from openpilot.starpilot.ui.onroad_border import compact_border, compact_roundness, half_colors
 from openpilot.starpilot.ui.onroad_compact_widgets import CompactHudRenderer, MiciSidebarWidgets, compact_wheel_warning
 from openpilot.starpilot.ui.onroad_personality import PersonalityWidget
-from openpilot.starpilot.ui.onroad_curve import GlowPhase, controlling as curve_controlling, glow_color, intensity, render_glow, status_label
-from openpilot.starpilot.ui.onroad_conditional import boost_displayed, stop_active
+from openpilot.starpilot.ui.onroad_curve import (GlowPhase, active_curve_curvature, controlling as curve_controlling,
+                                                glow_color, intensity, render_glow, status_label)
+from openpilot.starpilot.ui.onroad_conditional import BoostDisplay, boost_display_allowed, boost_displayed, stop_active
+from openpilot.starpilot.ui import horizon
 from openpilot.starpilot.ui.onroad_corner import CornerHintCache, render_corner_hint
 from openpilot.starpilot.ui.onroad_large_widgets import CurrentSpeedHud, UnifiedSpeedWidget, SteeringWheelWidget
 from openpilot.starpilot.ui.onroad_widget_style import draw_top_scrim
 from openpilot.starpilot.ui.onroad_cem_gauge import AetherGauge
 from openpilot.starpilot.ui.live_developer_sidebar import render_sidebar as render_live_sidebar
 from openpilot.starpilot.ui.layout_preview_sidebar import SIDEBAR_WIDTH
-from openpilot.starpilot.ui.onroad_state import AlertSize, OnroadState, manual_slc_confirmation, slc_action_occludes
+from openpilot.starpilot.ui.onroad_state import AlertSize, OnroadAlert, OnroadState, is_personality_notice, manual_slc_confirmation, slc_action_occludes
 from openpilot.starpilot.ui.onroad_stopped_timer import duration_color, duration_text, timer_size
 from openpilot.starpilot.ui.onroad_torque import TorqueBarWidget
 from openpilot.starpilot.ui.onroad_navigation import NavigationCard
@@ -128,6 +131,17 @@ def displayed_edge_color(state: OnroadState) -> rl.Color:
                            initial_steering=state.initial_aol_handoff and handoff_visible)
 
 
+def compact_edge_state(state: OnroadState) -> OnroadState:
+  """Keep transient profile notices from resetting the native C4 border."""
+  alert = state.alert
+  info_notice = (alert.alert_type in ("driveModeChanged/warning", "userBookmark/permanent") and
+                 alert.size in (AlertSize.SMALL, AlertSize.MID) and not alert.critical and
+                 not alert.user_prompt and alert.visual_alert == 0)
+  if is_personality_notice(alert) or info_notice:
+    return replace(state, alert=OnroadAlert())
+  return state
+
+
 class JetlinkRenderLayer(Protocol):
 
 
@@ -135,6 +149,8 @@ class JetlinkRenderLayer(Protocol):
 
 
 class OnroadView:
+  boost_display: BoostDisplay | None = None
+
   preview_pip_layer: PipLayer | None
   jetlink_status: JetlinkRenderLayer
 
@@ -143,6 +159,7 @@ class OnroadView:
                background_layer: OverlayLayer | None = None, projection_viewport: tuple[float, float] | None = None,
                wall_clock: Callable[[], datetime | None] | None = None):
     self.projection_viewport = projection_viewport
+    self.boost_display = BoostDisplay()
     self.wall_clock = wall_clock or (lambda: datetime.now().astimezone())
     self._corner_cache = CornerHintCache()
     self.quick_select_layer = None
@@ -187,9 +204,10 @@ class OnroadView:
       self._fade_path = asset_directory / "icons_mici/onroad/onroad_fade.png"
       self._fade: rl.Texture | None = None
 
-  def _prepare_compact_fade(self) -> None:
+  def _prepare_compact_fade(self) -> rl.Texture:
     if self._fade is None:
       self._fade = _load_fade(self._fade_path)
+    return self._fade
 
 
   def render(self, state: OnroadState) -> None:
@@ -424,11 +442,12 @@ class OnroadView:
     return getattr(self, "pip_layer", None) if state.camera_available else getattr(self, "preview_pip_layer", None)
 
   def _large(self, state: OnroadState) -> None:
+    state = self._boost_state(state, state)
     width, height = self.projection_viewport or (state.viewport_width, 1080)
     right_shift = width - 1860
     frame = rl.Rectangle(0, 0, width, height)
     content = rl.Rectangle(30, 30, width - 60, height - 60)
-    stroke = 30 if self.projection_viewport else (30 * state.customization.get("borderWidth", 100) + 50) // 100
+    stroke = (30 * state.customization.get("borderWidth", 100) + 50) // 100
     road = content if stroke == 30 else rl.Rectangle(stroke, stroke, width - 2 * stroke, height - 2 * stroke)
     # Current CameraView's no-frame placeholder stays at the disengaged blue.
     color = rl.Color(18, 40, 57, 255)
@@ -441,6 +460,9 @@ class OnroadView:
       elif self.background_layer is not None:
         self.background_layer(road, state)
       draw_top_scrim(content)
+      if state.horizon_layout:
+        height = content.height * .46
+        horizon.draw_art('bottom-feather.png', rl.Rectangle(content.x, content.y + content.height - height, content.width, height))
       ordered = bool(state.customization.get("widgetOrder", {}).get("large"))
       if ordered:
         self._ordered_widgets(content, state)
@@ -511,7 +533,7 @@ class OnroadView:
     # Projection has its own permanent escape control in this corner; the native
     # favorite-menu hint would overlap it and does not control projected input.
     if not self.projection_viewport and not state.quick_select_open and state.alert.size == AlertSize.NONE:
-      render_corner_hint(content, cache=self._corner_cache)
+      render_corner_hint(content, cache=self._corner_cache, horizon_layout=state.horizon_layout)
     label = status_label(state)
     if label is not None:
       preview = state.visual_preview
@@ -522,15 +544,29 @@ class OnroadView:
                       curve_color)
     self._traffic_badge(state, 56 + 45 * int(label is not None))
     self._pulse_glide_badge(state, 56 + 45 * (int(label is not None) + int(state.traffic_display is not None)))
-    render_glow(road, state, border_width=stroke, time_s=state.observed_ns / 1e9 if state.observed_ns else rl.get_time(),
-                phase=getattr(self, "_curve_glow_phase", None))
+    curvature = active_curve_curvature(state)
+    if curvature is None and not state.alert.critical and state.alert.size == AlertSize.NONE:
+      render_glow(road, state, border_width=stroke, time_s=state.observed_ns / 1e9 if state.observed_ns else rl.get_time(),
+                  phase=getattr(self, "_curve_glow_phase", None))
     rl.draw_rectangle_lines_ex(frame, stroke, rl.BLACK)
     self.status_edge.draw(road, 10, stroke, edge, state.alert.size != AlertSize.NONE or state.alert.critical,
-                          boost=boost_displayed(state), finish_boost=state.longitudinal_active and not state.traffic_mode,
+                          curvature=curvature, longitudinal_active=state.longitudinal_active, boost=state.extra_boost_active,
+                          boost_allowed=boost_display_allowed(state),
                           halves=half_colors(state, state.observed_ns / 1e9 if state.observed_ns else rl.get_time()))
     self._preview_badge(state)
 
+  def _boost_state(self, state, edge_state):
+    if self.boost_display is None:
+      return state
+    sample = state.extra_boost_mps2
+    allowed = boost_display_allowed(edge_state) and active_curve_curvature(edge_state) is None
+    now = state.observed_ns or int(rl.get_time() * 1e9)
+    visible = self.boost_display.update(now, sample if sample is not None and allowed else 0.)
+    return replace(state, extra_boost_active=visible) if sample is not None and visible != state.extra_boost_active else state
+
   def _compact(self, state: OnroadState) -> None:
+    state = self._boost_state(state, compact_edge_state(state))
+    edge_state = compact_edge_state(state) if self.boost_display is not None else state
     frame = rl.Rectangle(0, 0, 476, 240)
     driver_camera = state.appearance.camera_view == CameraViewChoice.DRIVER or state.reverse_driver_camera
     stock_layer = getattr(self, "stock_confidence_layer", None)
@@ -549,7 +585,7 @@ class OnroadView:
       self._stock_confidence_last_drive_frame = state.stock_confidence_drive_frame
     else:
       self._stock_confidence_last_source_ns = None
-    color = displayed_edge_color(state)
+    color = displayed_edge_color(edge_state)
     rl.draw_rectangle(0, 0, 536, 240, rl.BLACK)
     clip.begin_scissor_mode(0, 0, 476, 240)
     try:
@@ -559,8 +595,8 @@ class OnroadView:
         self.background_layer(frame, state)
       ordered = bool(state.customization.get("widgetOrder", {}).get("compact"))
       if ordered:
-        self._prepare_compact_fade()
-        rl.draw_texture_ex(self._fade, rl.Vector2(0, 0), 0, 1, rl.WHITE)
+        fade = self._prepare_compact_fade()
+        rl.draw_texture_ex(fade, rl.Vector2(0, 0), 0, 1, rl.WHITE)
         clip.end_scissor_mode()
         clip.begin_scissor_mode(0, 0, 536, 240)
         self._ordered_widgets(frame, state, driver_camera=driver_camera, stock_layer=stock_layer if use_stock else None)
@@ -569,8 +605,8 @@ class OnroadView:
         if self.extra_overlays is not None:
           self.extra_overlays(frame, state)
       else:
-        self._prepare_compact_fade()
-        rl.draw_texture_ex(self._fade, rl.Vector2(0, 0), 0, 1, rl.WHITE)
+        fade = self._prepare_compact_fade()
+        rl.draw_texture_ex(fade, rl.Vector2(0, 0), 0, 1, rl.WHITE)
         if state.alert.size == AlertSize.NONE and not driver_camera:
           self.compact_hud.render(state)
           if placement(state.customization, "compact", "torque_bar")["enabled"]:
@@ -614,8 +650,9 @@ class OnroadView:
     try:
       border, stroke = compact_border(state.customization)
       rl.draw_rectangle_lines_ex(frame, stroke, rl.BLACK)
-      self.status_edge.draw(border, 16, stroke, color, state.alert.size != AlertSize.NONE or state.alert.critical,
-                            boost=boost_displayed(state), finish_boost=state.longitudinal_active and not state.traffic_mode,
+      self.status_edge.draw(border, 16, stroke, color, edge_state.alert.size != AlertSize.NONE or edge_state.alert.critical,
+                            curvature=active_curve_curvature(edge_state), longitudinal_active=state.longitudinal_active,
+                            boost=edge_state.extra_boost_active, boost_allowed=boost_display_allowed(edge_state),
                             roundness=compact_roundness(stroke),
                             halves=half_colors(state, state.observed_ns / 1e9 if state.observed_ns else rl.get_time()))
     finally:
@@ -648,7 +685,8 @@ class OnroadView:
 
   @cached_property
   def status_edge(self) -> StatusEdge:
-    return StatusEdge()
+    return StatusEdge(compact_boost=self.fonts.profile == Profile.COMPACT and self.projection_viewport is None,
+                      headless_context=getattr(self.fonts, '_headless_context', False))
 
   def close(self) -> None:
     self.status_edge.close()

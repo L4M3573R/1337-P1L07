@@ -451,6 +451,52 @@ class FeatureSettingsOwner:
     return commit_exact(self.params, key="JeepBrakeHold", max_bytes=128, raw=b"1" if request.value == "On" else b"0",
                         expected=request.expected, authorized=authorized, temp_prefix=".jeep-hold-").verified
 
+  def _pacifica_eco_capability(self):
+    from opendbc.car.chrysler.pacifica_eco import pacifica_hybrid_eco_supported
+    cp = self.vehicle_params()
+    try:
+      if not pacifica_hybrid_eco_supported(cp):
+        return None
+      return (str(cp.carFingerprint), int(cp.flags),
+              tuple((str(config.safetyModel), int(config.safetyParam)) for config in cp.safetyConfigs),
+              str(cp.carVin) if cp.carVin else None)
+    except (AttributeError, TypeError, ValueError):
+      return None
+
+  def _apply_pacifica_eco(self, request):
+    from opendbc.car.chrysler.pacifica_eco import PACIFICA_HYBRID_ECO_MAX_MPH, PACIFICA_HYBRID_ECO_MIN_MPH
+    active_raws = tuple(str(v).encode("ascii") for v in range(PACIFICA_HYBRID_ECO_MIN_MPH, PACIFICA_HYBRID_ECO_MAX_MPH + 1))
+    valid_raws = (None, b"0", *active_raws)
+    if not request.confirmation or request.dependencies or request.related_source is not None or request.direction or request.display_unit:
+      return False
+    if request.key == "PacificaHybridEcoEnabled":
+      if request.value not in ("Off", "On"):
+        return False
+      raw = b"4" if request.value == "On" else b"0"
+      allow_repair = request.value == "Off"
+    elif request.key == "PacificaHybridEcoMaxFutureSpeed":
+      if request.expected not in active_raws:
+        return False
+      try:
+        number = float(request.value)
+      except (TypeError, ValueError):
+        return False
+      if not math.isfinite(number) or not number.is_integer():
+        return False
+      mph = int(number)
+      if not PACIFICA_HYBRID_ECO_MIN_MPH <= mph <= PACIFICA_HYBRID_ECO_MAX_MPH:
+        return False
+      raw = str(mph).encode("ascii")
+      allow_repair = False
+    else:
+      return False
+    def authorized():
+      return (bool(request.vehicle_fingerprint) and self.vehicle_fingerprint() == request.vehicle_fingerprint and
+              request.capability is not None and request.capability == self._pacifica_eco_capability() and
+              self.authority("parked_preferences") and (allow_repair or request.expected in valid_raws))
+    return commit_exact(self.params, key="PacificaHybridEcoMaxFutureSpeed", max_bytes=16, raw=raw,
+                        expected=request.expected, authorized=authorized, temp_prefix=".pacifica-eco-").verified
+
   def _toyota_sng_capability(self):
     from opendbc.car.toyota.sng import eligible
     cp = self.vehicle_params()
@@ -469,6 +515,23 @@ class FeatureSettingsOwner:
     return commit_exact(self.params, key="SNGHack", max_bytes=8, expected=request.expected,
                         raw=b"1" if request.value == "On" else b"0", authorized=authorized,
                         temp_prefix=".toyota-sng-").verified
+
+  def _toyota_dash_gap_capability(self):
+    from openpilot.starpilot.car.toyota.gap_personality import supported
+    cp = self.vehicle_params()
+    return (cp.carFingerprint, cp.carVin, int(cp.flags)) if supported(cp) else None
+
+  def _apply_toyota_dash_gap(self, request):
+    if not request.confirmation or request.value not in ("Off", "On") or request.dependencies:
+      return False
+
+    def authorized():
+      return (bool(request.vehicle_fingerprint) and self.vehicle_fingerprint() == request.vehicle_fingerprint and
+              request.capability is not None and request.capability == self._toyota_dash_gap_capability() and
+              self.authority("parked_preferences") and request.expected in (None, b"0", b"1"))
+
+    return commit_exact(self.params, key="ToyotaDashDistanceSync", max_bytes=8, raw=b"1" if request.value == "On" else b"0",
+                        expected=request.expected, authorized=authorized, temp_prefix=".toyota-dash-gap-").verified
 
   def _enhanced_bsm_capability(self) -> tuple | None:
     from opendbc.car.toyota.enhanced_bsm import supported
@@ -852,7 +915,9 @@ class FeatureSettingsOwner:
       if (kona_radar_capability(self) is not None or
           self._long_pitch_capability() is not None or self._bolt_disable_capability() is not None or
           self._auto_hold_capability() is not None or self._enhanced_bsm_capability() is not None or
+          self._toyota_dash_gap_capability() is not None or
           self._toyota_sng_capability() is not None or self._jeep_hold_capability() is not None or
+          self._pacifica_eco_capability() is not None or
           self._mqb_cluster_takeover_capability() is not None or self._pedal_setup_capability() is not None or
           self.subaru_smoothing.capability() is not None or
           self._subaru_avh_capability() is not None or self._subaru_startup_capability() is not None or self._subaru_sng_capability() is not None or
@@ -893,6 +958,11 @@ class FeatureSettingsOwner:
                            "Hold the brake for over one second at a complete stop with cruise main on and cruise disengaged. " +
                            "Holds until you press the gas; normal cruise stop-and-go is unchanged. Applies after the next startup.")
       rows.extend([replace(row, available=row.available and self._readable("ToyotaAutoHold"), capability=capability)] if capability is not None else [])
+      gap_capability = self._toyota_dash_gap_capability()
+      if gap_capability is not None:
+        row = self._bool_row("ToyotaDashDistanceSync", "Match Toyota Dash Distance", configurable and parked and self.authority("parked_preferences"),
+                             "Use the factory distance button to select your StarPilot driving personality. Applies after the next startup.")
+        rows.append(replace(row, available=row.available and self._readable("ToyotaDashDistanceSync"), capability=gap_capability))
       bsm_capability = self._enhanced_bsm_capability()
       if bsm_capability is not None:
         row = self._bool_row("ToyotaEnhancedBsm", "Enhanced Blind Spot Monitoring",
@@ -918,6 +988,48 @@ class FeatureSettingsOwner:
                              configurable and parked and self.authority("vehicle") and self.authority("parked_preferences"),
                              "Retains a cruise-controlled stop until you press a pedal or cancel cruise. Applies after the next startup")
         rows.append(replace(row, available=row.available and self._readable("JeepBrakeHold"), capability=jeep_capability))
+      pacifica_eco_capability = self._pacifica_eco_capability()
+      if pacifica_eco_capability is not None:
+        from opendbc.car.chrysler.pacifica_eco import PACIFICA_HYBRID_ECO_MAX_MPH, PACIFICA_HYBRID_ECO_MIN_MPH
+        value, raw, valid = self._value("PacificaHybridEcoMaxFutureSpeed")
+        readable = self._readable("PacificaHybridEcoMaxFutureSpeed")
+        valid_values = ("0", *(str(v) for v in range(PACIFICA_HYBRID_ECO_MIN_MPH, PACIFICA_HYBRID_ECO_MAX_MPH + 1)))
+        valid_choice = valid and readable and value in valid_values
+        allowed = configurable and parked and self.authority("parked_preferences")
+        enabled = valid_choice and value != "0"
+        rows.append(FeatureRow(
+          "PacificaHybridEcoEnabled",
+          "Hybrid Eco Mode",
+          ("On" if enabled else "Off") if valid_choice else "Invalid saved value",
+          raw,
+          ("Off", "On") if valid_choice else (),
+          available=allowed and readable,
+          default_value="Off",
+          repair_value="" if valid_choice else "Off",
+          vehicle_fingerprint=self.vehicle_fingerprint(),
+          capability=pacifica_eco_capability,
+          reason="Invalid saved value" if not valid_choice else
+                 "Gradually paces stock ACC set speed ahead of current speed to avoid engine kick-on. Applies after the next startup."
+                 if allowed else "Unavailable with the current vehicle or feature settings",
+        ))
+        if enabled:
+          rows.append(FeatureRow(
+            "PacificaHybridEcoMaxFutureSpeed",
+            "Eco ACC Speed Cap",
+            value,
+            raw,
+            step=1.0,
+            minimum=float(PACIFICA_HYBRID_ECO_MIN_MPH),
+            maximum=float(PACIFICA_HYBRID_ECO_MAX_MPH),
+            unit="mph",
+            available=allowed and readable,
+            default_value="4",
+            vehicle_fingerprint=self.vehicle_fingerprint(),
+            capability=pacifica_eco_capability,
+            presets=(("2", "2 mph"), ("4", "4 mph"), ("7", "7 mph")),
+            reason="Maximum mph stock ACC set speed stays ahead of current speed. Applies after the next startup."
+                   if allowed else "Unavailable with the current vehicle or feature settings",
+          ))
       rows.extend(self.tesla_screen.rows(parked))
       rows.extend(self.tesla_coop.rows(parked))
       rows.extend(self.gm_cancel_remap.rows(parked))
@@ -960,6 +1072,13 @@ class FeatureSettingsOwner:
         row = self._bool_row("KonaRadarTesting", "Radar Testing", parked and self.authority("parked_preferences"),
                              "Logs radar and cruise traffic after restart. Keep the vehicle parked. StarPilot steering and speed control stay off.")
         rows.append(replace(row, available=row.available and self._readable("KonaRadarTesting"), capability=kona_radar))
+      from openpilot.starpilot.car.hyundai.wind_parked_test import capability as wind_test_capability
+      wind_test = wind_test_capability(self)
+      if wind_test is not None:
+        row = self._bool_row("KonaRadarTesting", "Alpha Long Startup Test", parked and self.authority("parked_preferences"),
+                             "Runs once in Park before READY. StarPilot steering and speed control stay off for this startup.")
+        rows.append(replace(row, available=row.available and self._readable("KonaRadarTesting"),
+                            vehicle_fingerprint=wind_test[0], capability=wind_test))
       avh_capability = self._subaru_avh_capability()
       if avh_capability is not None:
         row = self._bool_row("SubaruAvhStartup", "AVH On at Startup", parked and self.authority("parked_preferences"),
@@ -1508,6 +1627,9 @@ class FeatureSettingsOwner:
     if key in ("DeveloperUI", "LatSmoothSeconds"):
       return self.subaru_smoothing.apply(request)
     if key == "KonaRadarTesting":
+      from openpilot.starpilot.car.hyundai import wind_parked_test
+      if request.capability == wind_parked_test.capability(self) and request.capability is not None:
+        return wind_parked_test.apply(self, request)
       from openpilot.starpilot.car.hyundai.kona_radar_test import apply
       return apply(self, request)
     if key == "SubaruAvhStartup":
@@ -1533,10 +1655,14 @@ class FeatureSettingsOwner:
       return self._apply_mqb_cluster_takeover(request)
     if key == "JeepBrakeHold":
       return self._apply_jeep_hold(request)
+    if key in ("PacificaHybridEcoEnabled", "PacificaHybridEcoMaxFutureSpeed"):
+      return self._apply_pacifica_eco(request)
     if key == "AlphaLongitudinalEnabled":
       return self._apply_alpha_long(request)
     if key == "SNGHack":
       return self._apply_toyota_sng(request)
+    if key == "ToyotaDashDistanceSync":
+      return self._apply_toyota_dash_gap(request)
     if key == "ToyotaEnhancedBsm":
       return self._apply_enhanced_bsm(request)
     if key == "ToyotaAutoHold":

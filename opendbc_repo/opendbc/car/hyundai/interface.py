@@ -3,7 +3,7 @@ from opendbc.car.hyundai.ioniq5pe_long_profile import required as pe_long_requir
 from opendbc.car.pedal import supported_pedal_detected
 from opendbc.car.hyundai.classic_scc_aol import CLASSIC_SCC_IDS
 from opendbc.car import Bus, get_safety_config, structs, uds
-from opendbc.car.hyundai.discovery import kona_electric_se_candidate
+from opendbc.car.hyundai.discovery import kona_electric_se_candidate, kona_ev_non_scc_candidate
 from opendbc.car.hyundai.fingerprints import FW_VERSIONS
 from opendbc.car.hyundai.ccnc_ev_stock import EV6_HDA2_STOCK_PARAM
 from opendbc.car.hyundai.hyundaicanfd import CanBus
@@ -143,6 +143,10 @@ class CarInterface(CarInterfaceBase):
         cp.dashcamOnly = True
         cp.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.noOutput)]
       cp.autoResumeSng = False
+    elif (candidate == CAR.HYUNDAI_KONA_EV_NON_SCC and kona_ev_non_scc_candidate(fingerprint, car_fw) == candidate and
+          cp.safetyConfigs[-1].safetyParam == 0x1041):
+      cp.flags &= ~HyundaiFlags.HAS_LDA_BUTTON.value
+      cp.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.KONA_EV_LABEL_CRUISE.value
     return cp
 
   @staticmethod
@@ -358,13 +362,10 @@ class CarInterface(CarInterfaceBase):
     from opendbc.car.hyundai.legacy_long_aol import CARS as legacy_long_cars
     if candidate == CAR.KIA_CARNIVAL_2025 and any(fw.ecu == Ecu.fwdCamera and fw.fwVersion == CARNIVAL_2027_CAMERA_FW for fw in car_fw):
       ret.alphaLongitudinalAvailable = False
-    if (candidate == CAR.KIA_NIRO_EV_2ND_GEN and
-        ret.flags == (HyundaiFlags.CANFD | HyundaiFlags.EV | HyundaiFlags.CANFD_LKA_STEER_MSG | HyundaiFlags.CANFD_LKA_STEER_MSG_ALT) and
-        any(fw.ecu == Ecu.adas and fw.address == 0x730 and fw.bus == 1 and
-            fw.fwVersion == b'\xf1\x00SG2 ADRV 1.00 1.05 220609' for fw in car_fw) and
-        any(fw.ecu == Ecu.fwdCamera and fw.address == 0x7C4 and fw.bus == 1 and
-            fw.fwVersion == b'\xf1\x00SG2EMFC  AT USA LHD 1.01 1.08 99211-AT000 220531' for fw in car_fw)):
-      ret.alphaLongitudinalAvailable = False
+    from opendbc.car.hyundai.generic_hda2_startup import niro_requires_factory_cruise
+    if niro_requires_factory_cruise(ret, car_fw):
+      ret.alphaLongitudinalAvailable = not is_release
+      alpha_long = False
     ret.openpilotLongitudinalControl = not i30 and alpha_long and ret.alphaLongitudinalAvailable and candidate not in legacy_long_cars
     if (candidate in (CAR.KIA_CARNIVAL_2025, CAR.KIA_CARNIVAL_HEV_4TH_GEN) and
         ret.flags & HyundaiFlags.CANFD_ALT_BUTTONS and 0x1aa in fingerprint[CAN.ECAN] and
