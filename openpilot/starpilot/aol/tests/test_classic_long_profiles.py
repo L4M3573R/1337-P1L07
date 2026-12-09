@@ -45,7 +45,8 @@ def test_actual_final_factory_state_and_exact_marked_configuration(identity, lda
   assert not qualified(release)
 
 
-@pytest.mark.parametrize('identity', (CAR.GENESIS_G80, CAR.KIA_XCEED_PHEV, CAR.HYUNDAI_ELANTRA_2024, CAR.HYUNDAI_ELANTRA_HEV_2024))
+# 1337: the Elantra Hybrid 2024 is admitted by exact camera-SCC word (c94919795b, CAMERA_LONG_IDS), so it is not listed.
+@pytest.mark.parametrize('identity', (CAR.GENESIS_G80, CAR.KIA_XCEED_PHEV, CAR.HYUNDAI_ELANTRA_2024))
 def test_unqualified_legacy_prepared_owner_and_camera_topologies_excluded(identity):
   assert not qualified(params(identity))
 
