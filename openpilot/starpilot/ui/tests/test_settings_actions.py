@@ -190,7 +190,8 @@ class TestSettingsActions(unittest.TestCase):
     requests = []
     state = SettingsState()
     handler = SettingsInput(Profile.COMPACT, requests.append)
-    for point, destination in (((200, 100), Destination.TOGGLES), ((500, 100), Destination.NETWORK)):
+    # 1337: L4 Custom is the first compact card, ahead of Toggles.
+    for point, destination in (((200, 100), Destination.L4_CUSTOM), ((500, 100), Destination.TOGGLES)):
       handler.press(*point, state)
       handler.release(*point, state)
       self.assertEqual(requests[-1].destination, state.destination(destination))

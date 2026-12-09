@@ -26,7 +26,7 @@ def test_compact_keeps_both_names_inside_the_model_row():
   view._icon = Mock()
   measure = Mock(side_effect=lambda text, role, size: SimpleNamespace(width=len(text) * size * .6))
   state = SimpleNamespace(version="7", branch="Dom", commit_date="", model_label="A" * 60 + "/" + "B" * 60,
-                          network="none", network_strength=0)
+                          network="none", network_strength=0, upload="")
   # Stop after rendering the header; later sections need unrelated home state.
   class EndHeader(Exception):
     pass
