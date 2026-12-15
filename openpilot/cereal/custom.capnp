@@ -224,6 +224,7 @@ struct StarPilotCarState @0xf35cc4560bbf6ec2 {
   toyotaCruise @38 :ToyotaCruise;
   gmRegenGear @40 :Bool;
   toyotaDashGap @41 :UInt8;  # 0 unavailable, 1 far, 2 medium, 3 close
+  toyotaRadarBrakeHold @42 :Bool;  # paired carState is in the brake-only Prius radar hold
 
   struct ToyotaCruise {
     version @0 :UInt16;
@@ -555,6 +556,8 @@ struct SlcAction @0x9ccdc8676701b412 {
     pulseGlideToggle @11;
     disengageRequest @12;
     cruiseStep @13;
+    disengageLateral @14;
+    controllerAolToggle @15;
   }
 }
 
@@ -583,6 +586,7 @@ struct SlcCruiseEvent @0xcd96dafb67a082d0 {
     cpFingerprint @2 :Text;
     engaged @3 :Bool;
     notArmed @4 :Bool;
+    brakeHandoff @5 :Bool;
   }
 
   enum Kind {

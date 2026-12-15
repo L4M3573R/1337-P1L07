@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from openpilot.starpilot.drive_state.owner import DriveStateOwner
+from openpilot.starpilot.drive_state.tesla_park import TeslaParkOffroad
 from openpilot.starpilot.drive_state.resolver import Mode, effective_onroad, should_start as resolve_start
 from openpilot.starpilot.storage import starpilot_storage_root
 from collections import OrderedDict, namedtuple
@@ -32,6 +33,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.system.hardware.power_monitoring import PowerMonitoring
 from openpilot.system.hardware.power_telemetry import PowerTelemetry
 from openpilot.system.hardware.hardware_timing import HardwareLoopTiming
+from openpilot.system.hardware.clock_report import ClockReport
 from openpilot.system.hardware.fan_controller import FanController
 from openpilot.system.hardware.wifi_watchdog import WifiWatchdog
 from openpilot.starpilot.power.cpu_boost import CONFIG_NAME as CPU_BOOST_CONFIG, CpuBoost
@@ -237,6 +239,7 @@ def hw_state_thread(end_event, hw_queue):
 def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> None:
   system_stats = LinuxSystemStats() if sys.platform == "linux" else None
   timing = HardwareLoopTiming()
+  clock_report = ClockReport() if COMMA_HARDWARE else None
   pm = messaging.PubMaster(['deviceState'])
   sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "chestnutState"], poll="pandaStates")
 
@@ -278,7 +281,8 @@ def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> Non
 
   params = Params()
   drive_state = DriveStateOwner(params, starpilot_storage_root() / "drive-state")
-  drive_mode = Mode.AUTO
+  requested_mode = Mode.AUTO
+  tesla_park = TeslaParkOffroad(params)
   physical_ignition_prev = None
   requested_onroad_prev = None
   power_monitor = PowerMonitoring()
@@ -337,7 +341,10 @@ def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> Non
     if physical_ignition_prev is not None or (sm.updated["pandaStates"] and len(pandaStates) > 0):
       physical_ignition_prev = physical_ignition
     if sm.frame % round(SERVICE_LIST['pandaStates'].frequency * DT_HW) == 0:
-      drive_mode = drive_state.snapshot().mode
+      requested_mode = drive_state.snapshot().mode
+      tesla_park.refresh_preference()
+    drive_mode = tesla_park.effective_mode(requested_mode, started=started_ts is not None, ignition=physical_ignition,
+                                           panda_current=sm.updated['pandaStates'] and sm.valid['pandaStates'], pandas=pandaStates)
     requested_onroad = effective_onroad(drive_mode, onroad_conditions)
     request_edge = requested_onroad_prev is not None and requested_onroad != requested_onroad_prev
     requested_onroad_prev = requested_onroad
@@ -513,6 +520,9 @@ def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> Non
       started_ts = None
       if off_ts is None:
         off_ts = time.monotonic()
+
+    if clock_report is not None:
+      clock_report.update(started_ts is not None, time.monotonic())
 
     # Offroad power monitoring
     voltage = None if peripheralState.pandaType == log.PandaState.PandaType.unknown else peripheralState.voltage

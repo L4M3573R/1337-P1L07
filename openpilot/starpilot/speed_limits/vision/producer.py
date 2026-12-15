@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from functools import partial
 
 import math
@@ -13,7 +14,7 @@ import numpy as np
 
 from openpilot.common.constants import CV
 from openpilot.starpilot.speed_limits.vision.model import cv2
-from openpilot.starpilot.speed_limits.vision.traffic_signs import TrafficSignModelCore as VisionModelCore
+from openpilot.starpilot.speed_limits.vision.dsp_signs import AcceleratedSignCore as VisionModelCore
 from openpilot.starpilot.speed_limits.vision.stop_observation import StopEvidence, StopBox, STOP_MAX_AGE_NS
 from openpilot.starpilot.speed_limits.vision.observation import MODEL_ID, MAX_FRAME_AGE_NS, MAX_RESULT_AGE_NS, MAX_PAIR_SKEW_NS, clock_pair_ns
 from openpilot.starpilot.spot_monitor.preferences import enabled as vasm_enabled
@@ -111,9 +112,9 @@ def _convert_camera_buffer(info) -> tuple[np.ndarray, int, int] | None:
   if cv2 is None:
     return None
   buffer, eof_boot_ns, frame_id, stride, width, height, uv_offset = info
-  # VisionBuf borrows client-owned shared memory. Copy before another receive
-  # or reconnect; only the owned array is used for conversion and inference.
-  raw = np.frombuffer(buffer.data, dtype=np.uint8).copy()
+  # VisionBuf borrows client-owned shared memory, valid until the next receive or reconnect. The conversion reads
+  # it straight from there into an owned frame, the only array inference sees, so no copy of the buffer is made.
+  raw = np.frombuffer(buffer.data, dtype=np.uint8)
   required = uv_offset + stride * (height // 2)
   if raw.size < required:
     return None
@@ -230,6 +231,11 @@ def _publish_ready_stop(pm, sm, params, stops, *, session, stream, is_metric, of
 
 
 def main() -> None:
+  with ExitStack() as cleanup:
+    _run(cleanup)
+
+
+def _run(cleanup: ExitStack) -> None:
   import openpilot.cereal.messaging as messaging
   from openpilot.cereal.visionipc import VisionStreamType
   from msgq.visionipc import VisionIpcClient
@@ -252,6 +258,8 @@ def main() -> None:
       cv2.setNumThreads(1)
     is_metric = params.get_bool('IsMetric')
     core = VisionModelCore(is_metric=is_metric, speed_enabled=tasks[0])
+    if (close := getattr(core, 'close', None)) is not None:
+      cleanup.callback(close)
     core.set_coexistence(coexistence)
   except Exception as error:
     cloudlog.error('vision SLC model unavailable: %s', error)
@@ -281,6 +289,8 @@ def main() -> None:
             core.set_speed_enabled(tasks[0])
           except Exception as error:
             cloudlog.error('vision SLC model unavailable: %s', error)
+            if (close := getattr(core, 'close', None)) is not None:
+              close()
             core = None
           else:
             core.reset()
@@ -478,6 +488,8 @@ def main() -> None:
         cloudlog.error('vision SLC inference unavailable: %s', error)
         _send(pm, session=session, status='unavailable', stream=stream)
         client = None
+        if (close := getattr(core, 'close', None)) is not None:
+          close()
         core = None
         continue
       sm.update(0)

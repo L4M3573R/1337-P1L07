@@ -11,10 +11,11 @@ import zlib
 
 from openpilot.starpilot.ui.layout_preview_renderer import LayoutPreviewRenderer, _Canvas, _DriverMonitorArt, _png_rgba, sample_state
 from openpilot.starpilot.ui.layout_preview_sidebar import SAMPLE_METRICS, metric_rects, render_sidebar
-from openpilot.starpilot.ui.onroad_customization import default_document
+from openpilot.starpilot.ui.onroad_customization import default_document, fit_to_road
 from openpilot.starpilot.ui.onroad_personality import PersonalityWidget
 from openpilot.starpilot.ui.presentation import Profile
 from openpilot.starpilot.ui.raylib import rl
+from openpilot.starpilot.ui.status_edge import StatusEdge
 
 
 class LayoutPreviewRendererTests(unittest.TestCase):
@@ -31,7 +32,7 @@ class LayoutPreviewRendererTests(unittest.TestCase):
         state = canvas.render.call_args.args[0]
         self.assertEqual(state.viewport_width, width)
         self.assertIs(state.appearance.show_developer_sidebar, sidebar)
-        self.assertEqual(state.customization, document)
+        self.assertEqual(state.customization, fit_to_road(document, width))
         renderer({**payload, 'art': 'backdrop'})
         self.assertEqual(canvas.render.call_args.args[0].viewport_width, width)
         renderer({**payload, 'art': True})
@@ -125,7 +126,7 @@ class LayoutPreviewRendererTests(unittest.TestCase):
     with patch('openpilot.starpilot.ui.layout_preview_renderer.rl.is_window_ready', return_value=True), \
          patch('openpilot.starpilot.ui.layout_preview_renderer._Canvas') as canvas_type:
       renderer = LayoutPreviewRenderer()
-      for sidebar, art, width, viewport in ((False, None, 2160, 2160), (True, None, 1860, 1860), (False, True, 1860, 2160)):
+      for sidebar, art, viewport in ((False, None, 2160), (True, None, 1860), (False, True, 2160)):
         payload = {'profile': 'large', 'scene': 'engaged', 'document': {**document, 'developerSidebar': sidebar}}
         if art:
           payload['art'] = True
@@ -135,8 +136,8 @@ class LayoutPreviewRendererTests(unittest.TestCase):
         state = call.call_args.args[0]
         large = state.customization['layouts']['large']
         self.assertEqual(state.viewport_width, viewport)
-        self.assertEqual(large['cruise_limits']['x'], 2130 - card if width == 2160 else 1830 - card)
-        self.assertEqual(large['steering_wheel']['x'], -270 if width == 2160 else 30)
+        self.assertEqual(large['cruise_limits']['x'], 2130 - card if viewport == 2160 else 1830 - card)
+        self.assertEqual(large['steering_wheel']['x'], -270 if viewport == 2160 else 30)
       renderer.close()
 
   def test_fixed_scenes_have_no_camera_or_live_input(self):
@@ -253,9 +254,12 @@ class LayoutPreviewRendererTests(unittest.TestCase):
     canvas.viewport = None
     self.enterContext(patch.object(canvas, 'view', NS(personality=PersonalityWidget(), compact_hud=NS(_was_cruise_active=False, _set_speed_alpha=NS(x=0.0),
                                    _wheel_alpha=NS(x=0.0), _wheel_y=NS(x=25.0)),
-                     torque_bar=NS(_torque_filter=NS(x=0.0), _alpha_filter=NS(x=0.0))), create=True))
+                     torque_bar=NS(_torque_filter=NS(x=0.0), _alpha_filter=NS(x=0.0)), status_edge=StatusEdge()), create=True))
+    canvas.view.status_edge.sweep.role, canvas.view.status_edge.sweep.started = (22, 127, 64), 1.0
     braking = sample_state("braking", default_document())
     canvas._settle(braking)
+    self.assertIsNone(canvas.view.status_edge.sweep.started)
+    self.assertIsNone(canvas.view.status_edge.sweep.role)
     assert canvas.view is not None
     self.assertTrue(canvas.view.compact_hud._was_cruise_active)
     assert canvas.view is not None

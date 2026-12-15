@@ -7,6 +7,10 @@ from openpilot.starpilot.lateral import hkg_vehicle_shaping as shaping
 
 from openpilot.starpilot.lateral.hkg_torque_policy import HKGShapedTorquePolicy, supported_torque_cp
 
+EV6_HDA2_EXTRA_CENTER_DAMPING = 0.26
+EV6_HDA2_HIGHWAY_PHASE_BLEND = .88
+
+
 PROFILES = {
   'ioniq_5': (frozenset((CAR.HYUNDAI_IONIQ_5,)), shaping.IONIQ_5_BASE_LAT_ACCEL_FACTOR_MULT),
   'ioniq_ev_old': (
@@ -71,6 +75,9 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
     self.canfd = bool(cp.flags & HyundaiFlags.CANFD)
     self.ioniq_5_hda2 = self.profile == 'ioniq_5' and bool(cp.flags & HyundaiFlags.CANFD_LKA_STEER_MSG)
     self.ev6_hda2 = self.profile == 'kia_ev6' and bool(cp.flags & HyundaiFlags.CANFD_LKA_STEER_MSG)
+    ev6_hda1 = self.profile == 'kia_ev6' and not self.ev6_hda2 and bool(cp.flags & HyundaiFlags.CANFD_CAMERA_SCC)
+    self.ev6_hda1_path = FirstOrderFilter(0., .45, parent.dt, initialized=False) if ev6_hda1 else None
+    self.ev6_hda1_weight = 0.
     self.carnival_hev = cp.carFingerprint == CAR.KIA_CARNIVAL_HEV_4TH_GEN
     self.requested_curvature = 0.0
     self.future_lateral_accel = 0.0
@@ -79,6 +86,10 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
     super().__init__(parent, cp)
     hda1_camera = self.profile == 'ioniq_5' and bool(cp.flags & HyundaiFlags.CANFD_CAMERA_SCC) and not self.ioniq_5_hda2
     self.ioniq_5_hda1_ff = FirstOrderFilter(0.0, 0.20, self.dt, initialized=False) if hda1_camera else None
+    self.ev6_ff = FirstOrderFilter(0., .16, self.dt, initialized=False) if self.ev6_hda2 else None
+    self.ev6_ff_active = False
+    self.tucson_output = FirstOrderFilter(0., .12, self.dt, initialized=False) if self.profile == 'tucson_4th_gen' else None
+    self.tucson_output_active = False
 
   supported_cp = staticmethod(lambda cp: policy_for(cp) is not None)
 
@@ -91,6 +102,22 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
         self.ioniq_5_hda1_ff.initialized = False
       if active:
         self.ioniq_5_hda1_ff.update(self.future_lateral_accel)
+    if self.ev6_ff is not None:
+      self.ev6_ff_active = (active and not (safety_limited or curvature_limited or self.steering_pressed or
+                                            self.previous_pressed or cs.leftBlinker or cs.rightBlinker))
+      if not self.ev6_ff_active:
+        self.ev6_ff.initialized = False
+    self.ev6_hda1_weight = 0.
+    if self.ev6_hda1_path is not None and (not active or curvature_limited or self.steering_pressed or
+                                         self.previous_pressed or cs.leftBlinker or cs.rightBlinker):
+      self.ev6_hda1_path.initialized = False
+    elif self.ev6_hda1_path is not None:
+      self.ev6_hda1_weight = 1.
+    if self.tucson_output is not None:
+      self.tucson_output_active = (active and not (curvature_limited or self.steering_pressed or
+                                                    self.previous_pressed or cs.leftBlinker or cs.rightBlinker))
+      if not self.tucson_output_active:
+        self.tucson_output.initialized = False
     return super().update(active, cs, vm, params, safety_limited, curvature, curvature_limited, delay)
 
   def feedforward_context(self, value, setpoint, jerk, measurement, speed):
@@ -117,6 +144,18 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
     if self.profile == 'kia_forte':
       return value * shaping.get_kia_forte_ff_scale(setpoint, jerk, speed) * shaping.get_kia_forte_center_taper_scale(setpoint, speed)
     if self.profile == 'kia_ev6':
+      path = self.ev6_hda1_path
+      if path is not None and self.ev6_hda1_weight:
+        demand = max(abs(setpoint), abs(self.future_lateral_accel))
+        self.ev6_hda1_weight = float(np.interp(speed, (19., 25.), (0., 1.)) * np.interp(demand, (.35, .85), (1., 0.)))
+        if self.ev6_hda1_weight > 0.:
+          # Smooth the path component while preserving road-bank and steering-offset compensation.
+          future = self.future_lateral_accel
+          filtered = path.update(future)
+          correction = (filtered if filtered * future > 0. else 0.) - future
+          value += self.ev6_hda1_weight * float(np.clip(correction, -.22, .22))
+        else:
+          path.initialized = False
       ff_scale = shaping.get_kia_ev6_ff_scale(setpoint, jerk, speed)
       if (17.0 < speed < 23.0 and 0.65 < abs(setpoint) < 3.1 and jerk != 0.0 and
           not (self.steering_pressed or self.previous_pressed)):
@@ -124,7 +163,24 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
         curve_weight = float(np.interp(abs(setpoint), (.65, 1., 2.5, 3.1), (0., 1., 1., 0.)))
         steady_scale = shaping.get_kia_ev6_ff_scale(setpoint, 0.0, speed)
         ff_scale += .60 * road_speed * curve_weight * (steady_scale - ff_scale)
-      return value * ff_scale * shaping.get_kia_ev6_center_taper_scale(setpoint, speed)
+      if (self.ev6_hda2 and speed > 27. and .45 < abs(setpoint) < 1.45 and jerk != 0. and
+          not (self.steering_pressed or self.previous_pressed)):
+        highway = np.interp(speed, (27., 31.), (0., 1.))
+        arc = np.interp(abs(setpoint), (.45, .65, 1.15, 1.45), (0., 1., 1., 0.))
+        steady_scale = shaping.get_kia_ev6_ff_scale(setpoint, 0., speed)
+        ff_scale += EV6_HDA2_HIGHWAY_PHASE_BLEND * highway * arc * (steady_scale - ff_scale)
+      value *= ff_scale * shaping.get_kia_ev6_center_taper_scale(setpoint, speed)
+      ev6_ff = self.ev6_ff
+      if ev6_ff is not None and self.ev6_ff_active:
+        speed_weight = min(1., max(0., (speed - 27.) / 3.))
+        demand = max(abs(setpoint), abs(self.future_lateral_accel))
+        curve_weight = min(1., max(0., (.45 - demand) / .25))
+        if speed_weight > 0. and curve_weight > 0. and np.isfinite(value):
+          adjustment = (ev6_ff.update(value) - value) * .8 * speed_weight * curve_weight
+          shaped = value + min(.12, max(-.12, adjustment))
+          return shaped if shaped * value > 0. else 0.
+        ev6_ff.initialized = False
+      return value
     if self.profile == 'kia_carnival':
       return value * shaping.get_kia_carnival_unwind_ff_scale(setpoint, measurement, jerk, speed)
     return value
@@ -180,6 +236,8 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
     return (base, 1.0)
 
   def pid_error_context(self, error, setpoint, speed):
+    if self.ev6_hda1_weight:
+      return error * (1. - .42 * self.ev6_hda1_weight)
     if self.profile == 'tucson_4th_gen' and not (self.steering_pressed or self.previous_pressed):
       speed_weight = np.interp(speed, (4., 7., 18., 22.), (0., 1., 1., 0.))
       shallow_curve = np.interp(abs(setpoint), (.65, 1.15), (1., 0.))
@@ -229,7 +287,8 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
         speed_weight = np.interp(speed, (7.5, 10.5, 16.0, 23.0), (0.0, 1.0, 1.0, 0.0))
         demand = max(abs(setpoint), abs(self.future_lateral_accel))
         center_weight = np.interp(demand, (0.17, 0.45), (1.0, 0.0))
-        scale *= 1.0 - 0.20 * speed_weight * center_weight
+        scale *= 1.0 - speed_weight * (0.20 * center_weight +
+                                       EV6_HDA2_EXTRA_CENTER_DAMPING * np.interp(demand, (0.30, 0.45), (1.0, 0.0)))
       return float(value * scale)
     if self.profile == 'kia_carnival':
       return (
@@ -253,6 +312,14 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
         turn_weight = np.interp(abs(setpoint), (.85, 1.35), (1., 0.))
         error_weight = np.interp(abs(setpoint - measurement), (.16, .52), (0., 1.))
         value *= 1.0 - .28 * speed_weight * turn_weight * error_weight
+      if self.tucson_output_active and self.tucson_output is not None:
+        demand = max(abs(setpoint), abs(self.future_lateral_accel))
+        blend = .80 * np.interp(speed, (4., 10.), (0., 1.)) * np.interp(demand, (.8, 1.75), (1., 0.))
+        if blend > 0. and np.isfinite(value):
+          adjustment = float(np.clip(blend * (self.tucson_output.update(value) - value), -.16, .16))
+          output = value + adjustment
+          return output if output * value > 0. else 0.
+        self.tucson_output.initialized = False
       return value
     if self.profile == 'kona_non_scc':
       value *= shaping.get_kona_non_scc_center_taper_scale(setpoint, speed)

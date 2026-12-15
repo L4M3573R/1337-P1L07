@@ -209,13 +209,13 @@ def test_large_wheel_art_is_drawn_inside_its_crop_with_or_without_sidebar(monkey
   canvas = renderer._Canvas.__new__(renderer._Canvas)
   canvas.profile, canvas.viewport = Profile.LARGE, viewport
   monkeypatch.setattr(canvas, 'fonts', NS(profile=Profile.LARGE), raising=False)
-  canvas.target = NS(texture=object())
+  canvas.target = rl.RenderTexture()
   view = OnroadView.__new__(OnroadView)
   view.personality = Mock()
   monkeypatch.setattr(view, 'fonts', canvas.fonts, raising=False)
   view.projection_viewport = viewport
   view.steering_wheel = SteeringWheelWidget(Path('/unused'))
-  view.steering_wheel._texture = object()  # Real widget geometry, without loading a GL texture.
+  view.steering_wheel._texture = rl.Texture()  # Real widget geometry, without loading a GL texture.
   canvas.view = view
   monkeypatch.setattr(canvas, '_settle', lambda state: None)
   monkeypatch.setitem(renderer.RUNTIME_PREVIEW_WIDGETS, 'large', ('steering_wheel',))
@@ -225,7 +225,8 @@ def test_large_wheel_art_is_drawn_inside_its_crop_with_or_without_sidebar(monkey
                  'image_format', 'image_flip_vertical', 'image_crop', 'unload_image', 'draw_circle', 'draw_ring', 'draw_texture_pro'):
     monkeypatch.setattr(rl, method, Mock())
   pixels = np.zeros(192 * 192 * 4, dtype=np.uint8)
-  monkeypatch.setattr(renderer, 'load_render_target', Mock(return_value=NS(data=pixels)))
+  monkeypatch.setattr(renderer, 'software_readback', lambda: False)
+  monkeypatch.setattr(renderer, 'load_native_target', Mock(return_value=NS(data=pixels)))
   monkeypatch.setattr(renderer, '_png_rgba', Mock(return_value=b'png'))
   state = renderer.sample_state('braking', document)
   canvas.render_widget_art(replace(state, appearance=replace(state.appearance, show_developer_sidebar=sidebar)), positions)
@@ -253,7 +254,7 @@ def test_starport_widgets_get_sprites_and_empty_ones_keep_the_sketch(monkeypatch
   canvas = renderer._Canvas.__new__(renderer._Canvas)
   canvas.profile, canvas.viewport = Profile.LARGE, viewport
   monkeypatch.setattr(canvas, 'fonts', NS(profile=Profile.LARGE), raising=False)
-  canvas.target = NS(texture=object())
+  canvas.target = rl.RenderTexture()
   drawn = []
   monkeypatch.setattr(canvas, 'view', NS(_ordered_widgets=lambda content, state, only_widget=None: drawn.append(only_widget)), raising=False)
   monkeypatch.setattr(canvas, '_settle', lambda state: None)
@@ -263,7 +264,8 @@ def test_starport_widgets_get_sprites_and_empty_ones_keep_the_sketch(monkeypatch
                  'image_format', 'image_flip_vertical', 'image_crop', 'unload_image'):
     monkeypatch.setattr(rl, method, Mock())
   # Only the nav card draws anything; every other StarPort widget comes back transparent.
-  monkeypatch.setattr(renderer, 'load_render_target', lambda texture: NS(data=np.full(1920 * 1080 * 4, 255 if drawn[-1] == 'nav_card' else 0, np.uint8)))
+  monkeypatch.setattr(renderer, 'software_readback', lambda: False)
+  monkeypatch.setattr(renderer, 'load_native_target', lambda texture: NS(data=np.full(1920 * 1080 * 4, 255 if drawn[-1] == 'nav_card' else 0, np.uint8)))
   png = Mock(return_value=b'png')
   monkeypatch.setattr(renderer, '_png_rgba', png)
   canvas.render_widget_art(renderer.sample_state('general', document), layout['widgets'], general=True)
@@ -315,9 +317,11 @@ def test_saved_large_speed_position_keeps_horizon_style(monkeypatch, dx, dy, cen
   from unittest.mock import Mock
   from openpilot.starpilot.ui import horizon
   from openpilot.starpilot.ui.layout_preview_renderer import sample_state
+  from openpilot.starpilot.ui.large_speed_geometry import moved_speed_box
   from openpilot.starpilot.ui.onroad_customization import decode_document
   from openpilot.starpilot.ui.onroad_large_widgets import CurrentSpeedHud
-  from openpilot.starpilot.ui.presentation import FontRole, Profile
+  from typing import cast
+  from openpilot.starpilot.ui.presentation import BitmapFonts, FontRole, Profile
   from openpilot.starpilot.ui.raylib import rl
 
   document = default_document()
@@ -334,9 +338,64 @@ def test_saved_large_speed_position_keeps_horizon_style(monkeypatch, dx, dy, cen
   monkeypatch.setattr(horizon, 'label', label)
   divider = Mock()
   monkeypatch.setattr(rl, 'draw_rectangle', divider)
-  CurrentSpeedHud(fonts).render(rl.Rectangle(30, 30, 2100, 1020), state)
+  CurrentSpeedHud(cast("BitmapFonts", fonts)).render(rl.Rectangle(30, 30, 2100, 1020), state)
   assert [call.args[1] for call in fonts.draw.call_args_list] == [FontRole.BOLD, FontRole.BOLD]
   assert fonts.draw.call_args.args[3] == number_left
   assert [call.args[0] for call in label.call_args_list] == ['MAX', '55', 'MPH']
   assert label.call_args.args[2] == unit_y
   assert divider.call_args.args[0] == (1137 if centered else 356 + dx)
+  max_labels = [call.args[:4] for call in label.call_args_list[:2]]
+  before = dict(restored)
+  restored['hideCurrentSpeed'] = True
+  speed = restored['layouts']['large']['current_speed']
+  speed['x'], speed['y'] = moved_speed_box(before, restored, speed)
+  divider.reset_mock()
+  fonts.draw.reset_mock()
+  label.reset_mock()
+  CurrentSpeedHud(cast("BitmapFonts", fonts)).render(rl.Rectangle(30, 30, 2100, 1020), state)
+  assert [call.args[:4] for call in label.call_args_list] == max_labels
+  fonts.draw.assert_not_called()
+  divider.assert_not_called()
+  restored['showMaxSpeed'] = False
+  label.reset_mock()
+  CurrentSpeedHud(cast("BitmapFonts", fonts)).render(rl.Rectangle(30, 30, 2100, 1020), state)
+  assert [call.args[:4] for call in label.call_args_list] == max_labels
+
+
+@pytest.mark.parametrize(('profile', 'widget', 'options', 'count'), [
+  ('large', 'steering_wheel', {'size': 150}, 1),
+  ('large', 'current_speed', {'opacity': 50}, 2),
+  ('compact', 'max_speed', {'enabled': False}, 2),
+])
+def test_widget_edits_reuse_unchanged_sprites(monkeypatch, profile, widget, options, count):
+  from unittest.mock import Mock
+  from openpilot.starpilot.ui import layout_preview_renderer as renderer
+  from openpilot.starpilot.ui.raylib import rl
+
+  owns_window = not rl.is_window_ready()
+  if owns_window:
+    rl.init_window(128, 128, 'Preview sprite reuse')
+  render = renderer.LayoutPreviewRenderer()
+  read = Mock(wraps=renderer.load_native_target)
+  monkeypatch.setattr(renderer, 'load_native_target', read)
+  try:
+    document = default_document()
+    request = {'document': document, 'profile': profile, 'scene': 'engaged', 'art': True}
+    render(request)
+    read.reset_mock()
+    document['layouts'][profile][widget].update(options)
+    edited = render(request)
+    assert read.call_count == count
+    assert render._canvas is not None
+    render._sheets.clear()
+    render._canvas._sprites.clear()
+    read.reset_mock()
+    assert render(request) == edited
+    assert read.call_count == len(RUNTIME_PREVIEW_WIDGETS[profile])
+    read.reset_mock()
+    render({**request, 'scene': 'braking'})
+    assert read.call_count == len(RUNTIME_PREVIEW_WIDGETS[profile])
+  finally:
+    render.close()
+    if owns_window:
+      rl.close_window()

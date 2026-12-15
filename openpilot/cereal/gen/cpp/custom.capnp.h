@@ -121,6 +121,8 @@ enum class Kind_b8cbd9e666181b95: uint16_t {
   PULSE_GLIDE_TOGGLE,
   DISENGAGE_REQUEST,
   CRUISE_STEP,
+  DISENGAGE_LATERAL,
+  CONTROLLER_AOL_TOGGLE,
 };
 CAPNP_DECLARE_ENUM(Kind, b8cbd9e666181b95);
 CAPNP_DECLARE_SCHEMA(cd96dafb67a082d0);
@@ -3662,6 +3664,8 @@ public:
 
   inline  ::uint8_t getToyotaDashGap() const;
 
+  inline bool getToyotaRadarBrakeHold() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -3843,6 +3847,9 @@ public:
 
   inline  ::uint8_t getToyotaDashGap();
   inline void setToyotaDashGap( ::uint8_t value);
+
+  inline bool getToyotaRadarBrakeHold();
+  inline void setToyotaRadarBrakeHold(bool value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -6633,6 +6640,8 @@ public:
 
   inline bool getNotArmed() const;
 
+  inline bool getBrakeHandoff() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -6679,6 +6688,9 @@ public:
 
   inline bool getNotArmed();
   inline void setNotArmed(bool value);
+
+  inline bool getBrakeHandoff();
+  inline void setBrakeHandoff(bool value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -18629,6 +18641,20 @@ inline void StarPilotCarState::Builder::setToyotaDashGap( ::uint8_t value) {
       ::capnp::bounded<9>() * ::capnp::ELEMENTS, value);
 }
 
+inline bool StarPilotCarState::Reader::getToyotaRadarBrakeHold() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<71>() * ::capnp::ELEMENTS);
+}
+
+inline bool StarPilotCarState::Builder::getToyotaRadarBrakeHold() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<71>() * ::capnp::ELEMENTS);
+}
+inline void StarPilotCarState::Builder::setToyotaRadarBrakeHold(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<71>() * ::capnp::ELEMENTS, value);
+}
+
 inline  ::uint16_t StarPilotCarState::ToyotaCruise::Reader::getVersion() const {
   return _reader.getDataField< ::uint16_t>(
       ::capnp::bounded<0>() * ::capnp::ELEMENTS);
@@ -23821,6 +23847,20 @@ inline bool SlcCruiseEvent::TeslaStockCruise::Builder::getNotArmed() {
 inline void SlcCruiseEvent::TeslaStockCruise::Builder::setNotArmed(bool value) {
   _builder.setDataField<bool>(
       ::capnp::bounded<17>() * ::capnp::ELEMENTS, value);
+}
+
+inline bool SlcCruiseEvent::TeslaStockCruise::Reader::getBrakeHandoff() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<18>() * ::capnp::ELEMENTS);
+}
+
+inline bool SlcCruiseEvent::TeslaStockCruise::Builder::getBrakeHandoff() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<18>() * ::capnp::ELEMENTS);
+}
+inline void SlcCruiseEvent::TeslaStockCruise::Builder::setBrakeHandoff(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<18>() * ::capnp::ELEMENTS, value);
 }
 
 inline  ::uint16_t SlcCruiseEvent::TrafficModeGesture::Reader::getVersion() const {

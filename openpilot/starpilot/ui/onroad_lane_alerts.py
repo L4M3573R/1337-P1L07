@@ -56,3 +56,21 @@ def lateral_lane_alert(native: OnroadAlert, *, car: Any, control: Any, model: An
               if getattr(EventName, name) == event)
   return OnroadAlert((AlertSize.NONE, AlertSize.SMALL, AlertSize.MID, AlertSize.FULL)[warning.alert_size],
                      warning.alert_text_1, warning.alert_text_2, False, name + '/warning')
+
+
+def turn_notice(car, model, previous: str) -> OnroadAlert:
+  """AOL display hint only. Require a matching model turn and a single signal."""
+  left, right = bool(getattr(car, 'leftBlinker', False)), bool(getattr(car, 'rightBlinker', False))
+  if left == right or str(getattr(car, 'gearShifter', '')) not in ('drive', 'low', 'sport', 'manumatic'):
+    return OnroadAlert()
+  meta = getattr(model, 'meta', None)
+  if str(getattr(meta, 'laneChangeState', '')) != 'off':
+    return OnroadAlert()
+  scores = getattr(meta, 'desireState', ())
+  index = log.Desire.turnLeft if left else log.Desire.turnRight
+  kind = 'turnLeft/info' if left else 'turnRight/info'
+  # Require a strong initial prediction, then tolerate small confidence fluctuations.
+  threshold = 0.35 if previous == kind else 0.70
+  if len(scores) <= index or not threshold <= scores[index] <= 1.0:
+    return OnroadAlert()
+  return OnroadAlert(AlertSize.SMALL, 'Turning Left' if left else 'Turning Right', alert_type=kind)
