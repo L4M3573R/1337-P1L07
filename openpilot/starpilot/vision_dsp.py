@@ -15,11 +15,16 @@ BUNDLED_DIRECTORY = Path(__file__).resolve().parents[2] / "starpilot/assets/visi
 
 
 class ReplayNet:
-  def __init__(self, runner: Path, model: Path, digest: str, image_shape: tuple, outputs: dict, *, decoder=None, driving=False):
+  def __init__(self, runner: Path, model: Path, digest: str, image_shape: tuple, outputs: dict, *, decoder=None, driving=False,
+               bgr_lut: np.ndarray | None = None):
     with model.open("rb") as stream:
       if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
         raise ValueError(f"Unexpected DLC digest for {model.name}")
     self.image_shape = tuple(image_shape)
+    self.bgr_input = bgr_lut is not None
+    if bgr_lut is not None and (decoder is not None or self.image_shape != (1, 3, 256, 416) or
+                           bgr_lut.shape != (256, 3) or bgr_lut.dtype != np.float32 or not np.isfinite(bgr_lut).all()):
+      raise ValueError("Invalid native BGR input configuration")
     self.outputs = outputs
     self.decoder = decoder
     self.input = None
@@ -27,15 +32,20 @@ class ReplayNet:
     self.process = None
     try:
       command = [runner, model, *outputs]
+      if self.bgr_input:
+        command.insert(1, "--bgr-lut")
       env = None
       if driving:
         stage = str(runner.resolve().parent)
         env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(filter(None, (stage, os.getenv("LD_LIBRARY_PATH")))),
                    ADSP_LIBRARY_PATH=f"{stage};/;/dsp/cdsp")
         command.insert(1, "--driving")
-      self.process = subprocess.Popen(command, stdin=child, stdout=child, env=env)
+      self.process = subprocess.Popen(command, stdin=child.fileno(), stdout=child.fileno(), env=env)
       child.close()
       startup_deadline = monotonic() + 10
+      if bgr_lut is not None:
+        self._set_remaining_timeout(startup_deadline)
+        self.socket.sendall(np.ascontiguousarray(bgr_lut, dtype='<f4'))
       header = bytearray()
       while len(header) < 512:
         self._set_remaining_timeout(startup_deadline)
@@ -72,7 +82,11 @@ class ReplayNet:
         self.process.wait()
 
   def setInput(self, image):
-    if image.shape != self.image_shape or image.dtype != np.float32 or not np.isfinite(image).all():
+    if self.bgr_input:
+      valid = image.shape == (256, 416, 3) and image.dtype == np.uint8
+    else:
+      valid = image.shape == self.image_shape and image.dtype == np.float32 and np.isfinite(image).all()
+    if not valid:
       raise ValueError("Invalid replay image")
     self.input = image
 
@@ -83,7 +97,7 @@ class ReplayNet:
     try:
       deadline = monotonic() + 1
       self._set_remaining_timeout(deadline)
-      self.socket.sendall(np.ascontiguousarray(image.transpose(0, 2, 3, 1)))
+      self.socket.sendall(np.ascontiguousarray(image if self.bgr_input else image.transpose(0, 2, 3, 1)))
       result = {}
       for name, shape in self.outputs.items():
         data = np.empty(math.prod(shape), dtype=np.float32)

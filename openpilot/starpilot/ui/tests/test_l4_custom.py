@@ -129,7 +129,7 @@ def test_a_drive_being_recorded_does_not_rework_the_fuel_tile_more_than_twice_a_
 def test_building_and_showing_the_panel_never_works_the_fuel_out_on_the_screen_thread_and_lists_it_first(tmp_path, monkeypatch):
   from unittest.mock import Mock, patch
   import openpilot.selfdrive.ui.mici.layouts.settings.l4_custom as panel
-  from openpilot.system.ui.widgets.scroller import NavScroller
+  NavScroller = panel.NavScroller  # Umbra's ReadingPage since the 2026-12-17 merge
   monkeypatch.setattr(s, 'fuel_comparison', lambda root=None: pytest.fail("worked out on the screen's thread"))
   monkeypatch.setattr(s, 'fuel_headline', lambda: "this tank: comma saves 16% · 49 mi")
   monkeypatch.setattr(s, 'storage_root', lambda: tmp_path)

@@ -57,6 +57,7 @@ from openpilot.starpilot.speed_limits.runtime_settings import (
   ADVANCE_BYTES, ADVANCE_KEYS, CONFIRMATION_CHOICES,
   PEDAL_OVERRIDE_BYTES, PEDAL_OVERRIDE_CHOICES, PEDAL_OVERRIDE_KEY, SOURCE_PRIORITY_KEYS, WHEEL_OVERRIDE_KEY, PedalOverride,
 )
+from opendbc.car.honda.cluster_profile import CLUSTER_KEY, cluster_supported
 from openpilot.starpilot.aol.vehicle import policy_for as aol_policy_for
 from openpilot.starpilot.car.hyundai import software_cruise_settings as hyundai_software_cruise, stock_slc_settings
 from openpilot.starpilot.car.subaru import software_cruise_settings as subaru_software_cruise
@@ -240,7 +241,7 @@ class FeatureSettingsOwner:
       ('Off', 'On') if valid else (), default_value='Off', capability=capability, vehicle_fingerprint=self.vehicle_fingerprint(),
       available=valid and parked and self.authority('parked_preferences') and self.authority('preferences'),
       reason='Let StarPilot control acceleration and braking instead of factory ACC. ' +
-             'Takes effect next drive. May disable factory Automatic Emergency Braking.', level=SettingLevel.ADVANCED),)
+             'Takes effect next drive. May disable factory Automatic Emergency Braking.', level=SettingLevel.SIMPLE),)
 
   def _apply_alpha_long(self, request):
     from openpilot.starpilot.saved_document import commit_exact
@@ -421,6 +422,24 @@ class FeatureSettingsOwner:
               self.authority("parked_preferences") and request.expected in (None, b"0", b"1"))
     return commit_exact(self.params, key=request.key, max_bytes=128, raw=b"1" if request.value == "On" else b"0",
                         expected=request.expected, authorized=authorized, temp_prefix=".gm-stop-").verified
+
+  def _honda_cluster_capability(self):
+    cp = self.vehicle_params()
+    if cluster_supported(cp) and not self.params.get_bool("IsReleaseBranch"):
+      return (str(cp.carFingerprint), str(cp.carVin), int(cp.flags), int(cp.safetyConfigs[0].safetyParam))
+    return None
+
+  def _apply_honda_cluster(self, request):
+    if request.value not in ("Off", "On") or request.dependencies or request.expected not in (None, b"0", b"1"):
+      return False
+
+    def authorized():
+      return (bool(request.vehicle_fingerprint) and request.vehicle_fingerprint == self.vehicle_fingerprint() and
+              request.capability is not None and request.capability == self._honda_cluster_capability() and
+              self.authority("vehicle") and self.authority("parked_preferences"))
+
+    return commit_exact(self.params, key=CLUSTER_KEY, max_bytes=8, raw=b"1" if request.value == "On" else b"0",
+                        expected=request.expected, authorized=authorized, temp_prefix=".honda-cluster-").verified
 
   def _mqb_cluster_takeover_capability(self) -> tuple | None:
     cp = self.vehicle_params()
@@ -925,7 +944,6 @@ class FeatureSettingsOwner:
               FeatureRow("", "Curve Speed Controller", "Adjust how speed is reduced for curves ahead", page=FeaturePage.CURVE, available=True),
               FeatureRow("", "Speed Limit Controller", "Choose speed-limit sources, offsets, and confirmation behavior", page=FeaturePage.SLC, available=True),
               FeatureRow("", "Long Planner", "Tune acceleration, braking, and following distances", page=FeaturePage.PROFILES, available=True),
-              FeatureRow("", "Driving Modes", "Choose Automatic, Chill or End to End", page=FeaturePage.CONDITIONAL, available=True),
               FeatureRow("", "Developer Parameters", "Advanced acceleration and braking parameters",
                          page=FeaturePage.DEVELOPER_LONGITUDINAL, available=True),
               FeatureRow("", "Wheel Controls", "Assign steering-wheel buttons and cruise behavior", page=FeaturePage.WHEEL, available=True)]
@@ -958,10 +976,6 @@ class FeatureSettingsOwner:
     elif page == FeaturePage.VEHICLE:
       title = "Vehicle Settings"
       rows = vehicle_rows(self, parked=parked, configurable=configurable, system_long=system_long)
-    elif page in (FeaturePage.CONDITIONAL, FeaturePage.CONDITIONAL_CEM):
-      title = "Driving Modes" if page == FeaturePage.CONDITIONAL else \
-              "Automatic Conditions"
-      rows.extend(self.conditional.rows(page, parked))
     elif page == FeaturePage.CURVE:
       title = "Curve Speed Controller"
       allowed = configurable and system_long and self.authority("long")
@@ -1008,6 +1022,10 @@ class FeatureSettingsOwner:
       title = "BluePilot Controller Options"
       rows.extend(FordBluePilotFeature(self).rows(parked, options=True))
       rows.extend(FordClusterFeature(self).rows(parked))
+    elif page in (FeaturePage.VEHICLE_PEDAL, FeaturePage.VEHICLE_RADAR):
+      from openpilot.starpilot.ui.preap_radar_feature import PAGE_TITLES
+      title = PAGE_TITLES[page]
+      rows.extend(self.preap_radar.page_rows(page))
     elif page == FeaturePage.TUNING:
       level = SettingLevel.ADVANCED
       title = "Manual steering tune"
@@ -1177,7 +1195,6 @@ class FeatureSettingsOwner:
     elif page == FeaturePage.LANE_CHANGE:
       title = "Lane Changes"
       rows.extend(self.lane_changes.rows(parked))
-      rows.extend(self.conditional.rows(page, parked))
     elif page == FeaturePage.PROFILES:
       title = "Long Planner"
       rows.append(self._bool_row(PLANNER_SELECTION_KEY, "Use StarPilot Longitudinal Planner", self.authority("preferences"),
@@ -1190,6 +1207,7 @@ class FeatureSettingsOwner:
         reason=("Improves stopping behavior at traffic lights and enables automatic stopping at detected stop signs. Press the accelerator to continue."
                 if system_long else "Inactive with factory cruise. Enhanced Stops requires StarPilot longitudinal control.")))
       offset_row = self._number_row("ForceStopDistanceOffset", "Stop Distance Adjustment", allowed and force_enabled == "1")
+      rows.extend(self.conditional.rows(page, parked))
       rows.append(replace(offset_row, default_reset_available=allowed and parked and offset_row.step > 0,
                           reason="Positive values stop farther forward; negative values stop earlier"))
       approach_row = self._bool_row(LEAD_APPROACH_KEY, "Approaching lead buffer",
@@ -1357,7 +1375,7 @@ class FeatureSettingsOwner:
         "Parked changes apply after the next drive starts. These are explicit manual overrides, separate from Auto Learn."
         if page == FeaturePage.TUNING else
         "Configure features supported by this vehicle. Restart requirements are shown with each setting."
-        if page == FeaturePage.VEHICLE else
+        if page in (FeaturePage.VEHICLE, FeaturePage.VEHICLE_PEDAL, FeaturePage.VEHICLE_RADAR) else
         "Configure automatic Chill and End to End switching."
         if page in (
             FeaturePage.CONDITIONAL,
@@ -1474,6 +1492,8 @@ class FeatureSettingsOwner:
       return self._apply_gm_stop(request)
     if key == "LongPitch":
       return self._apply_long_pitch(request)
+    if key == CLUSTER_KEY:
+      return self._apply_honda_cluster(request)
     if key == MUTE_CLUSTER_TAKEOVER:
       return self._apply_mqb_cluster_takeover(request)
     if key == "JeepBrakeHold":

@@ -6,6 +6,7 @@ import { GxState } from "./state.js"
 import { connectionError } from "./polling.js"
 import { reactive, nextTick, defineAsyncComponent } from "../vendor/vue/vue.esm-browser.js"
 import { GalaxySettingRow, settingControl } from "./galaxy-setting-row.js"
+import { closeAlphaWhy } from "./alpha-why.js"
 import { ReverseProxySettings } from "./reverse-proxy.js"
 import { AppReminderSettings } from "./app-reminder.js"
 import { OnroadLayoutPage } from "./onroad-layout.js"
@@ -13,6 +14,7 @@ import { FavoritesPage } from "./favorites.js"
 import { SoundPacks } from "./sound-packs.js"
 import { CloudProviderPage } from "./cloud-provider.js"
 import { GxNotice } from "./notice.js"
+import { refreshRestartNeeds } from "./restart-needs.js"
 import { route } from "./route-state.js"
 import { settingLevel, settingVisible, saveSettingsMode } from "./settings-levels.js"
 
@@ -25,7 +27,7 @@ const post = (fetcher, path, body, signal) => fetcher(path, {
 
 export const SETTINGS_SECTIONS = Object.freeze([
   { id: "lateral", label: "Lateral (Steering)", icon: "bi-arrows-move", pages: ["aol", "lane_change", "lane", "torque", "torque/developer"] },
-  { id: "longitudinal", label: "Longitudinal (Speed & Following)", icon: "bi-speedometer2", pages: ["profiles", "conditional", "curve", "slc", "personalities", "aggressive", "standard", "relaxed", "traffic", "profiles/developer"] },
+  { id: "longitudinal", label: "Longitudinal (Speed & Following)", icon: "bi-speedometer2", pages: ["profiles", "curve", "slc", "personalities", "aggressive", "standard", "relaxed", "traffic", "profiles/developer"] },
   { id: "wheel", label: "Wheel Controls", icon: "bi-controller", pages: ["wheel"] },
   { id: "visual", label: "Visual (Display & UI)", icon: "bi-eye", pages: ["display", "appearance", "ui_layout", "favorites", "pip"] },
   { id: "sounds", label: "Sounds & Alerts", icon: "bi-volume-up", pages: ["sounds"] },
@@ -58,6 +60,30 @@ const SECTION_LINKS = {
 
 const activeSettings = new Set()
 const settingsPreference = reactive({ mode: "simple", saving: false, revision: 0 })
+
+// The Alpha Longitudinal switch is an Advanced setting. The lock explanation can be opened from any page (the
+// Longitudinal Curves page too, before any settings page has loaded the saved mode), so it switches here.
+// The lock explanation's "Go to" opens Vehicle Settings. When the address already is Vehicle Settings but another
+// tab is showing, the open settings page switches to the asked section.
+const sectionRequest = reactive({ id: "", count: 0 })
+export function showSettingsSection(id) { sectionRequest.id = id; sectionRequest.count++ }
+
+export function advancedSettingsShown() { return settingsPreference.mode === "advanced" }
+export async function showAdvancedSettings() {
+  if (settingsPreference.mode === "advanced") return true
+  if (settingsPreference.saving) return false
+  settingsPreference.saving = true
+  settingsPreference.revision++
+  try {
+    settingsPreference.mode = await saveSettingsMode("advanced")
+  } catch {
+    return false
+  } finally {
+    settingsPreference.saving = false
+    settingsPreference.revision++
+  }
+  return settingsPreference.mode === "advanced"
+}
 
 export const settingsBusy = state => ["updating", "saving"].includes(state.status) || !!state.pending || !!state.reviewing
 
@@ -278,8 +304,8 @@ export class SettingsFeed {
     const attempt = this.generation
     const result = await operation
     if (result?.saved === true) {
+      refreshRestartNeeds()
       if (page === "localization") globalThis.dispatchEvent?.(new Event("galaxy-language-changed"))
-      if (page === "conditional") globalThis.dispatchEvent?.(new Event("galaxy-driving-mode-changed"))
       for (const feed of activeSettings) {
         if (feed !== this && !feed.pending && !feed.saving) feed.load(feed.page, { keepData: true, quiet: true })
       }
@@ -341,6 +367,7 @@ export const SettingsPage = {
     },
     categoryVisible() { return settingVisible({ level: this.state.data?.level }, this.advancedMode) },
     advancedMode() { return this.state.settingsPreference?.mode === "advanced" },
+    sectionRequestCount() { return sectionRequest.count },
     sentryStatus() { return sentryMonitorStatus(this.state.data, this.state.error) },
     busy() { return this.state.settingsPreference?.saving || settingsBusy(this.state) || !!this.state.testingSound || !!this.$refs?.vehicleEditor?.busy },
     vehicleSection() { return this.initialPage === "hub" && this.activeSection.id === "vehicle" },
@@ -379,10 +406,10 @@ export const SettingsPage = {
     rowCards() {
       const heads = []
       const owner = (this.state.data?.rows || []).map((row) => {
-        if (row.heading) heads.push({ title: row.label, key: row.id || row.key, collapsible: !!row.collapsed })
+        if (row.heading) heads.push({ title: row.label, key: row.id || row.key, collapsible: !!row.collapsed, desc: row.reason || "" })
         return heads.length
       })
-      const cards = [{ title: "", key: "main", entries: [], collapsible: false, open: true }, ...heads.map(({ title, key, collapsible }) => ({ title, key, entries: [], collapsible, open: !collapsible }))]
+      const cards = [{ title: "", key: "main", entries: [], collapsible: false, open: true }, ...heads.map(({ title, key, collapsible, desc }) => ({ title, key, desc, entries: [], collapsible, open: !collapsible }))]
       for (const entry of this.visibleRows) if (!entry.row.heading) cards[owner[entry.index] || 0].entries.push(entry)
       for (const card of cards) if (card.collapsible) card.open = this.state.openCards.includes(card.key)
       const page = this.state.data?.page
@@ -400,11 +427,22 @@ export const SettingsPage = {
         if (this.state.jerkOpen) return [{ title: "Jerk settings", key: "jerk", entries: jerk, open: true }]
         main.jerkLink = jerk.some(entry => entry.visible)
       }
-      return cards.filter((card, index) => !index || card.entries.length)
+      const kept = cards.filter((card, index) => !index || card.entries.length)
+      // On the Tesla Wheel Controls page every control sits under its own card, so the page's empty first card goes.
+      // Other pages keep it: on a nested page its header holds the title, Simple/Advanced and help.
+      const teslaWheel = this.state.data?.page === "wheel" && (this.state.data.rows || []).some(row => String(row.id || "").startsWith("tesla_input:"))
+      return teslaWheel && !cards[0].entries.length && kept.length > 1 ? kept.slice(1) : kept
     },
   },
   watch: {
-    "state.data.page"() { this.state.jerkOpen = false },
+    "state.data.page"() { this.state.jerkOpen = false; closeAlphaWhy(false) },
+    sectionRequestCount() {
+      const section = this.mode === "local" && this.initialPage === "hub" && this.visibleSections?.find(item => item.id === sectionRequest.id)
+      if (section && this.state.favoritesOpen && !this.$refs.favoritesEditor?.busy) {
+        this.state.favoritesOpen = false
+        this.selectSection(section)
+      } else if (section && section.id !== this.activeSection?.id) this.selectSection(section)
+    },
     "state.data"(data) {
       if (data) {
         Object.assign(this.state.pageLevels, data.pageLevels || {})
@@ -427,6 +465,7 @@ export const SettingsPage = {
     if (this.feed.active && this.navigation.scroll) window.scrollTo(this.navigation.scroll.x, this.navigation.scroll.y)
   },
   beforeUnmount() {
+    closeAlphaWhy(false)
     const { data, section, parents } = this.state
     this.navigation.settings = {
       key: this.navigationKey, page: data?.page || this.restoredPage || this.initialPage, section, parents: parents.slice(),
@@ -564,7 +603,6 @@ export const SettingsPage = {
       <p class="gx-page-description" v-else-if="(state.data?.page || initialPage) === 'sounds'">Adjust alert and chime volumes. Test alert plays on your comma while offroad; Auto previews a quiet-cabin starting level. Immediate warnings keep their safety volume ramp.</p>
       <p class="gx-page-description" v-else-if="(state.data?.page || initialPage) === 'display'">Brightness, screen sleep, and interaction timing.</p>
       <p class="gx-page-description" v-else-if="initialPage === 'lane_change'">Configure lane-change assistance, signal timing, steering pace and following gap.</p>
-      <p class="gx-page-description" v-else-if="state.data?.page === 'conditional' || state.data?.page.startsWith('conditional/')">Choose when to switch between Chill and End to End. Applies on supported vehicles when StarPilot controls acceleration and braking.</p>
       <p class="gx-page-description" v-else-if="state.data?.page === 'profiles'">Adjust acceleration, braking and following for each driving personality.</p>
       <p class="gx-page-description" v-else-if="state.data?.page === 'traffic'">Tune low-speed following and jerk, blending toward Aggressive at higher speeds.</p>
       <p class="gx-page-description" v-else-if="state.data?.page === 'aol'">Keep steering assistance active independently of cruise control.</p>
@@ -573,7 +611,7 @@ export const SettingsPage = {
       <p class="gx-page-description" v-else-if="state.data?.page === 'lane'">Choose lane-centering behavior and alerts.</p>
       <p class="gx-page-description" v-else-if="state.data?.page === 'curve'">Set how the vehicle slows for curves ahead.</p>
       <p class="gx-page-description" v-else-if="state.data?.page === 'slc'">Control how speed limits change your set speed.</p>
-      <p class="gx-page-description" v-else-if="state.data?.page === 'wheel'">Assign what the steering-wheel controls do.</p>
+      <p class="gx-page-description" v-else-if="state.data?.page === 'wheel' && !state.data.rows?.some(row => row.id?.startsWith('heading:tesla_'))">Assign what the steering-wheel controls do.</p>
       <p class="gx-page-description" v-else-if="['aggressive','standard','relaxed'].includes(state.data?.page)">Adjust acceleration, braking and following for this driving style.</p>
       <GxState v-if="mode !== 'local'">Local settings are unavailable in preview.</GxState>
       <template v-else>
@@ -598,9 +636,9 @@ export const SettingsPage = {
             <div v-if="state.jerkOpen" class="gx-settings__actions gx-actions">
               <button type="button" class="gx-btn gx-btn--tonal" @click="state.jerkOpen = false"><i class="bi bi-arrow-left" aria-hidden="true"></i> {{ state.data.title }}</button>
             </div>
-            <GxCollapse v-for="(card, cardIndex) in rowCards" :key="card.key"><section v-show="!card.entries.length || card.entries.some(entry => entry.visible)" class="gx-card gx-settings__section">
+            <GxCollapse v-for="(card, cardIndex) in rowCards" :key="card.key"><section :data-setting="card.key || undefined" v-show="!card.entries.length || card.entries.some(entry => entry.visible)" class="gx-card gx-settings__section">
               <button v-if="card.collapsible" type="button" class="gx-section__header gx-section__header--toggle" :aria-expanded="card.open" @click="toggleCard(card.key)"><i class="bi bi-car-front" aria-hidden="true"></i><span class="gx-section__title">{{ card.title }}</span><i class="bi" :class="card.open ? 'bi-chevron-up' : 'bi-chevron-down'" aria-hidden="true"></i></button>
-              <div v-else-if="cardIndex" class="gx-section__header"><i class="bi bi-car-front" aria-hidden="true"></i><span class="gx-section__title">{{ card.title }}</span></div>
+              <div v-else-if="!['main', 'jerk'].includes(card.key)" class="gx-section__header" :class="{ 'gx-section__header--about': card.desc }"><i class="bi bi-car-front" aria-hidden="true"></i><span class="gx-section__heading"><span class="gx-section__title">{{ card.title }}</span><span v-if="card.desc" class="gx-section__about">{{ card.desc }}</span></span></div>
               <div v-else class="gx-section__header"><i class="bi" :class="activeSection.icon" aria-hidden="true"></i><span class="gx-section__title">{{ state.jerkOpen ? card.title : state.data.page === 'hub' ? activeSection.label : state.data.title }}</span>
                 <div v-if="state.data.page === 'sentry'" class="gx-sentry-status" :class="'gx-sentry-status--' + sentryStatus.tone" role="status">
                   <strong class="gx-sentry-status__label"><span class="gx-status-dot" aria-hidden="true"></span>{{ sentryStatus.label }}</strong>

@@ -131,9 +131,9 @@ class HKGHighwayFrictionTests(unittest.TestCase):
             traces = []
             for candidate in (controller, baseline):
               values = []
-              for _ in range(100):
+              for _ in range(200):
                 candidate.update(False, cs, vm, params, False, accel / speed ** 2, False, .3)
-              for _ in range(100):
+              for _ in range(200):
                 output, _, state = candidate.update(True, cs, vm, params, False, accel / speed ** 2, False, .3)
                 values.append((output, state.desiredLateralAccel, state.desiredLateralJerk, state.p, state.i, state.f))
               traces.append(values)
@@ -297,9 +297,35 @@ def test_tucson_damps_small_rapid_torque_corrections_without_reversing_request()
     small_reverse = policy.output_context(-.1, .1, 0., .1, speed)
     assert -.1 <= small_reverse <= 0.
     assert policy.output_context(0., .1, 0., .1, speed) == 0.
-    for _ in range(100):
+    for _ in range(200):
       settled = policy.output_context(.3, .1, 0., .1, speed)
     assert math.isclose(settled, unfiltered, abs_tol=1e-4)
-    expected_in_curve = policy.output_context(.4, 2., 0., 2., speed)
-    assert expected_in_curve == .4
+    assert policy.output_context(.4, 2., 0., 2., speed) < .4
+    # Extra curve damping cannot hold excess torque as the request unwinds.
+    assert policy.output_context(.2, 2., 0., 2., speed) == .2
+    assert policy.output_context(.4, 2., 1.5, 2., speed) == .4
     assert not policy.tucson_output.initialized
+    assert policy.output_context(.4, 2.6, 0., 2.6, speed) == .4
+    assert not policy.tucson_output.initialized
+
+
+def test_tucson_stock_camera_damps_back_and_forth_corrections_on_steady_roads():
+  flags = int(HyundaiFlags.CANFD | HyundaiFlags.CANFD_CAMERA_SCC)
+  for alpha_long in (False, True):
+    _, controller = controller_for(CAR.HYUNDAI_TUCSON_4TH_GEN, ControllerMode.STARPILOT, flags=flags,
+                                   openpilotLongitudinalControl=alpha_long, pcmCruise=not alpha_long)
+    policy = controller.starpilot_extension.policy
+    assert policy.tucson_stock_camera == (not alpha_long)
+    policy.tucson_output_active = True
+    for direction in (-1., 1.):
+      setpoint, speed = direction * .8, 24.
+      policy.future_lateral_accel = setpoint
+      settled = policy.friction_context(setpoint, 0., setpoint, speed)
+      swinging = policy.friction_context(setpoint, 0., setpoint - direction * .4, speed)
+      assert settled[0] == swinging[0]
+      assert math.isclose(swinging[1], settled[1] * (1. if alpha_long else .45))
+      policy.future_lateral_accel = direction * 2.8
+      assert policy.friction_context(setpoint, 0., 0., speed) == settled
+      policy.tucson_output_active = False
+      assert policy.friction_context(setpoint, 0., 0., speed) == settled
+      policy.tucson_output_active = True

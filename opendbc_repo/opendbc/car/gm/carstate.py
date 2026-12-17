@@ -2,7 +2,7 @@ from opendbc.car.gm.steering_authority import SteeringAuthority, STEERING_COMMAN
 from opendbc.car.gm.values import is_volt_flashed_profile
 from opendbc.car.gps import CarGpsTracker, get_car_gps_config
 from opendbc.car.gm.values import gm_control_word, is_volt_one_pedal, camera_acc_pedal_profile, BrakeSource, volt_cc_pedal_profile
-from opendbc.car.gm.values import is_volt_longitudinal, is_gm_auto_hold
+from opendbc.car.gm.values import is_volt_longitudinal, is_gm_auto_hold, volt_ascm_brake_base_word
 from opendbc.car.gm.auto_hold import config_for as auto_hold_config_for, stopped_for_hold
 import copy
 from opendbc.can import CANDefine, CANParser, CANPacker
@@ -34,6 +34,7 @@ PEDAL_SENSOR_TIMEOUT_NS = 100_000_000  # Five expected 50 Hz frames.
 
 BUTTONS_DICT = {CruiseButtons.RES_ACCEL: ButtonType.accelCruise, CruiseButtons.DECEL_SET: ButtonType.decelCruise,
                 CruiseButtons.MAIN: ButtonType.mainCruise, CruiseButtons.CANCEL: ButtonType.cancel}
+HYBRID_PEDAL_BUTTONS = {button: event for button, event in BUTTONS_DICT.items() if button != CruiseButtons.CANCEL}
 
 
 class CarState(CarStateBase):
@@ -43,6 +44,7 @@ class CarState(CarStateBase):
     self.car_gps_tracker = CarGpsTracker(CP)
     self.car_gps_supported = self.car_gps_tracker.config is not None
     self.hybrid_profile = malibu_hybrid_profile(CP)
+    self.hybrid_control_word = gm_control_word(CP) if self.hybrid_profile is not None else None
     self.hybrid_buttons = HybridButtons()
     self.hybrid_sources = ()
     self.hybrid_status = None
@@ -322,7 +324,7 @@ class CarState(CarStateBase):
         pt_cp.ts_nanos["AcceleratorPedal2"]["AcceleratorPedal2"],
         pt_cp.ts_nanos["ECMEngineStatus"]["CruiseMainOn"],
         pt_cp.ts_nanos["EBCMRegenPaddle"]["RegenPaddle"])
-    control_word = gm_control_word(self.CP)
+    control_word = self.hybrid_control_word if self.hybrid_control_word is not None else gm_control_word(self.CP)
     if is_volt_longitudinal(self.CP):
       # Observe only actual resume/driver sources, using the finalized brake owner.
       alternate = is_volt_gateway_alternate_brake(self.CP) or (
@@ -410,24 +412,29 @@ class CarState(CarStateBase):
 
     # This is to avoid a fault where you engage while still moving backwards after shifting to D.
     # An Equinox has been seen with an unsupported status (3), so only check if either wheel is in reverse (2)
-    left_whl_sign = -1 if pt_cp.vl["EBCMWheelSpdRear"]["RLWheelDir"] == 2 else 1
-    right_whl_sign = -1 if pt_cp.vl["EBCMWheelSpdRear"]["RRWheelDir"] == 2 else 1
+    rear_wheels = pt_cp.vl["EBCMWheelSpdRear"]
+    front_wheels = pt_cp.vl["EBCMWheelSpdFront"]
+    gear = pt_cp.vl["ECMPRDNL2"]
+    left_whl_sign = -1 if rear_wheels["RLWheelDir"] == 2 else 1
+    right_whl_sign = -1 if rear_wheels["RRWheelDir"] == 2 else 1
+    fl, fr = front_wheels["FLWheelSpd"], front_wheels["FRWheelSpd"]
+    rl, rr = rear_wheels["RLWheelSpd"], rear_wheels["RRWheelSpd"]
+    # An isolated rear direction flip can cancel the four-wheel average during forward travel.
+    if (self.CP.carFingerprint == CAR.CHEVROLET_SILVERADO and self.CP.pcmCruise and not self.CP.openpilotLongitudinalControl and
+        {rear_wheels["RLWheelDir"], rear_wheels["RRWheelDir"]} == {1, 2} and
+        self.out.gearShifter == structs.CarState.GearShifter.drive and self.out.vEgo > 10. and
+        gear["PRNDL2"] == 4 and not gear["ManualMode"] and
+        all(abs(speed * CV.KPH_TO_MS * self.CP.wheelSpeedFactor - self.out.vEgo) < 2. for speed in (fl, fr, rl, rr))):
+      left_whl_sign = right_whl_sign = 1
     if self.gm_auto_hold_config.continued_stop_speed > .02:
       # Publish unscaled physical rear speeds for the exact SDGM retained-hold bound.
-      ret.wheelSpeeds.rl = pt_cp.vl["EBCMWheelSpdRear"]["RLWheelSpd"] * CV.KPH_TO_MS
-      ret.wheelSpeeds.rr = pt_cp.vl["EBCMWheelSpdRear"]["RRWheelSpd"] * CV.KPH_TO_MS
-    self.parse_wheel_speeds(ret,
-      left_whl_sign * pt_cp.vl["EBCMWheelSpdFront"]["FLWheelSpd"],
-      right_whl_sign * pt_cp.vl["EBCMWheelSpdFront"]["FRWheelSpd"],
-      left_whl_sign * pt_cp.vl["EBCMWheelSpdRear"]["RLWheelSpd"],
-      right_whl_sign * pt_cp.vl["EBCMWheelSpdRear"]["RRWheelSpd"],
-    )
+      ret.wheelSpeeds.rl = rl * CV.KPH_TO_MS
+      ret.wheelSpeeds.rr = rr * CV.KPH_TO_MS
+    self.parse_wheel_speeds(ret, left_whl_sign * fl, right_whl_sign * fr, left_whl_sign * rl, right_whl_sign * rr)
     # sample rear wheel speeds to match the safety which only uses the rear CAN message
     # standstill=True if ECM allows engagement with brake
-    ret.standstill = abs(pt_cp.vl["EBCMWheelSpdRear"]["RLWheelSpd"]) <= STANDSTILL_THRESHOLD and \
-                     abs(pt_cp.vl["EBCMWheelSpdRear"]["RRWheelSpd"]) <= STANDSTILL_THRESHOLD
+    ret.standstill = abs(rl) <= STANDSTILL_THRESHOLD and abs(rr) <= STANDSTILL_THRESHOLD
 
-    gear = pt_cp.vl["ECMPRDNL2"]
     self.gm_regen_gear = self.bolt_cc_profile and self.CP.carFingerprint in NO_ACC_BOLT_CAR and gear["PRNDL2"] in (5, 7)
     if gear["ManualMode"] == 1:
       ret.gearShifter = self.parse_gear_shifter("T")
@@ -738,7 +745,7 @@ class CarState(CarStateBase):
       self.cruise_buttons = CruiseButtons.INIT if semantic is None else semantic
       # Physical Cancel stops stock cruise while this exact pedal owner stays enabled.
       cancel_passthrough = self.hybrid_profile.pedal and self.hybrid_profile.longitudinal
-      button_map = {k: v for k, v in BUTTONS_DICT.items() if k != CruiseButtons.CANCEL} if cancel_passthrough else BUTTONS_DICT
+      button_map = HYBRID_PEDAL_BUTTONS if cancel_passthrough else BUTTONS_DICT
       side_buttons = (previous_semantic, semantic, *(value for edge in edges for value in edge))
       suppress_side_buttons = cancel_passthrough and any(b in (CruiseButtons.CANCEL, CruiseButtons.MAIN) for b in side_buttons)
       distance_events = [] if suppress_side_buttons else create_button_events(
@@ -771,7 +778,7 @@ class CarState(CarStateBase):
                     not ret.gasPressed and not ret.regenBraking)
     if volt_one_pedal and (
         self.camera_pedal_profile is not None and self.camera_pedal_profile.volt and not self.camera_pedal_profile.auto_hold or
-        self.camera_pedal_profile is None and int(self.CP.safetyConfigs[0].safetyParam) < 0xD110):
+        self.camera_pedal_profile is None and volt_ascm_brake_base_word(self.CP) < 0xD110):
       hold_current = hold_current and self.volt_one_pedal_mode and self.volt_one_pedal_stopped and not ret.brakePressed
     if not hold_current:
       self.gm_auto_hold_engaged = False
@@ -992,8 +999,21 @@ class CarState(CarStateBase):
     if gps is not None:
       pt_messages += [(name, float("nan")) for name in gps.messages]
 
+    pt_options = {}
+    cam_options = {}
+    if hybrid is not None:
+      # Keep message validation and timestamps for the inputs used by the hybrid.
+      pt_options["signals"] = {
+        "BCMGeneralPlatformStatus": ("ParkBrakeSwActive",),
+        "ECMEngineStatus": ("CruiseMainOn", "BrakePressed"),
+        "ECMAcceleratorPos": ("BrakePedalPos",),
+        "ESPStatus": ("TractionControlOn",),
+      }
+      # Hybrid button edges come from raw CAN. Steering receipts still use loopback history.
+      pt_options["store_history"] = cam_options["store_history"] = False
+
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, 0),
-      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_messages, 2),
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, 0, **pt_options),
+      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_messages, 2, **cam_options),
       Bus.loopback: CANParser(DBC[CP.carFingerprint][Bus.pt], loopback_messages, 128),
     }

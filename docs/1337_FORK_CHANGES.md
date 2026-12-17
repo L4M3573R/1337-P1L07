@@ -86,7 +86,11 @@ Each entry: what it does, where it lives, the commits, and what must survive a m
   hair below zero at standstill (`STANDSTILL_NOISE_MPS`), which used to wipe the driver's Pulse and Glide choice.
   The glide never drops more than 5 mph under the set speed (2026-11-15): the L4 band is 3 or 5 mph (5 or 8 km/h,
   `PG_DELTAS_*`, `set_pg_delta` rejects more) and `coast.py` clamps any stored band to `MAX_BAND_MPS`.
-- **CEM stops** (`dac4e3ce32`, `1102863c55`): `starpilot/conditional_mode/stop_release.py`, `stop.py`.
+- **Conditional Experimental retired (2026-12-17):** upstream `1ffdbc22ed` deleted CEM's planner host and moves every
+  car to full-time Experimental; the user chose to follow it. The CEM stop items below no longer run (their modules
+  are still in the tree, unhosted); the queue roll-up runs on the planner's stop hold and Force Stop's line reason
+  alone. Watch the first drives for the old "too slow on a 40 set" full-time Experimental complaint (2026-11-20).
+- **CEM stops** (retired 2026-12-17; `dac4e3ce32`, `1102863c55`): `starpilot/conditional_mode/stop_release.py`, `stop.py`.
   No light on the highway (2026-12-03, drive 00000112 bookmarks 1-4): in a stop-and-go highway jam both stop
   detectors (CEM in `projection.py`, Force Stop in `force_stop_runtime.py`) read the model's stop behind the crawling
   car as a red light and held the car while the queue crept away (the Elantra's own leading-vehicle-departure chime
@@ -190,6 +194,9 @@ Each entry: what it does, where it lives, the commits, and what must survive a m
   `selfdrive/ui/mici/layouts/settings/settings.py`, `.../l4_custom.py`, `starpilot/ui/l4_custom.py`. The comma shows
   StarPilot's compact menu, so the card must also be in `starpilot/ui/settings_state.py` (`Destination.L4_CUSTOM`,
   first in `COMPACT_MENU`) and opened in `starpilot/ui/runtime_app.py` (`_open_compact_destination`).
+  Since Project Umbra (2026-12-17 merge) the comma's menu is `starpilot/ui/umbra/settings.py`: "L4 Custom" is first in
+  `GROUPS['Settings']`, its icon and row icons are in `umbra/menu_icons.py` `EXACT`, and the panel subclasses Umbra's
+  `ReadingPage` (card pages) with display titles in `trial_title`.
 - **Compact driving controls redraw after AOL saves** (`92fdf51393`).
 - **Onroad screen paced to the camera, animations in real time** (2026-11-15): `system/ui/lib/application.py`
   (`frame_dt`, `add_frame_pacer`, `expected_fps` for the FPS monitor), `system/ui/lib/frame_filter.py`

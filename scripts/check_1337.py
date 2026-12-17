@@ -29,9 +29,8 @@ FEATURES = [
    [(STARPILOT + 'longitudinal/standing_gap.py', r'STAND_GAP_M = 3\.5'), (STARPILOT + 'longitudinal/queue_creep.py', r'class QueueCreep'),
     ('openpilot/selfdrive/controls/plannerd.py', r'apply_queue_creep'),
     ('openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.py', r'closer_stopped_gap_m'),
-    (STARPILOT + 'conditional_mode/stop_release.py', r'rolling_ok_until_ns'), (STARPILOT + 'longitudinal/enhanced_stop.py', r'self\.lead_stop_gap_m')],
-   [STARPILOT + 'longitudinal/tests/test_queue_creep.py', STARPILOT + 'longitudinal/tests/test_standing_gap_sim.py',
-    STARPILOT + 'conditional_mode/tests/test_stop_release.py']),
+    (STARPILOT + 'longitudinal/enhanced_stop.py', r'self\.lead_stop_gap_m')],
+   [STARPILOT + 'longitudinal/tests/test_queue_creep.py', STARPILOT + 'longitudinal/tests/test_standing_gap_sim.py']),
   ('OS images download from the home Unraid box first, upstream servers as fallbacks',
    [('scripts/agnos_mirror.py', r'MIRROR = '), ('openpilot/common/hardware/comma/agnos.json', r'"url": "http://100\.127\.177\.42:8791/system-')],
    ['openpilot/common/hardware/comma/tests/test_agnos_mirror.py']),
@@ -53,9 +52,6 @@ FEATURES = [
    [OPENDBC + 'car/hyundai/tests/test_daw.py', OPENDBC + 'safety/tests/test_hyundai_daw.py']),
   ('Cruise engages at the current speed down to 7 mph',
    [(OP + 'selfdrive/car/cruise.py', r'.')], [OP + 'selfdrive/car/tests/test_cruise_speed.py']),
-  ('CEM: stop past a lead stopping at the same spot; release when the stopped lead departs',
-   [(STARPILOT + 'conditional_mode/stop_release.py', r'.')],
-   [STARPILOT + 'conditional_mode/tests/test_stop.py', STARPILOT + 'conditional_mode/tests/test_stop_release.py']),
   ('Pulse and Glide: steady pulse, zero-torque/EV feather glide, dash-speed band, early phase switches',
    [(STARPILOT + 'controllers/coast.py', r'PULSE_START_LAG_S'), (STARPILOT + 'controllers/coast.py', r'CLUSTER_RATIO_TAU_S')],
    [STARPILOT + 'controllers/tests/test_coast.py']),
@@ -63,12 +59,8 @@ FEATURES = [
    [(STARPILOT + 'longitudinal/downhill_coast.py', r'def regen_coast_accel'),
     ('openpilot/selfdrive/controls/lib/longitudinal_planner.py', r'downhill_roll = regen_coast_accel')],
    [STARPILOT + 'longitudinal/tests/test_downhill_coast.py']),
-  ('CEM: no stop light above 65 mph or during a lane change at speed (phantom hard braking, 2026-11-25); '
-   'stop release keeps the departing-lead rule through upstream\'s turn handling',
-   [(STARPILOT + 'conditional_mode/stop.py', r'NO_LIGHT_ABOVE_MPH = 65'), (STARPILOT + 'conditional_mode/stop.py', r'lane_change = '),
-    (STARPILOT + 'conditional_mode/stop_release.py', r'LEAD_MAX_DISTANCE_M = 40'),
-    (STARPILOT + 'conditional_mode/stop_release.py', r'required_extent = min\(clear_road')],
-   [STARPILOT + 'conditional_mode/tests/test_stop.py', STARPILOT + 'conditional_mode/tests/test_stop_release.py']),
+  # 2026-12-17: upstream 1ffdbc22ed retired Conditional Experimental and the user chose full-time Experimental, so the
+  # CEM-hosted items (stopped-lead release, no stop light above 65 mph / in a lane change) no longer run and are not listed.
   ('Onroad drawing after the 2026-11-30 merge: lead and stop markers step by real frame time; the path projection waits '
    'only while nothing is drawn (upstream\'s faded disengaged path still projects)',
    [(STARPILOT + 'ui/path_markers.py', r'from openpilot.system.ui.lib.frame_filter import FrameFilter'),

@@ -43,7 +43,9 @@ static bool classic_long_camera_aol_param(uint16_t param) {
 }
 
 static bool classic_long_aol_param(uint16_t param) {
-  return (((param & 0x0404U) == 0x0404U) && ((param & 0xF3B8U) == 0U) && ((param & 3U) != 3U)) ||
+  // Upstream 6505e9679d: the Elantra 2024 refresh words, gas (0x840C/0x8C0C) and Hybrid (0x840E/0x8C0E, also ours).
+  return (param == 0x840CU) || (param == 0x8C0CU) ||
+         (((param & 0x0404U) == 0x0404U) && ((param & 0xF3B8U) == 0U) && ((param & 3U) != 3U)) ||
          classic_long_camera_aol_param(param);
 }
 

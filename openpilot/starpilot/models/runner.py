@@ -106,7 +106,7 @@ def load_verified_model(cam_w: int, cam_h: int, artifact_path: Path, behavior_ve
                         coherent_warp: Callable[[Any], None] | None = None,
                         prefetch: ArtifactPrefetch | None = None,
                         report: Callable[[str], None] | None = None) -> tuple["CatalogModelState", PreparedArtifact]:
-  from openpilot.starpilot.models.manager import ROOT, state_lock
+  from openpilot.starpilot.models.manager import ROOT, catalog, state_lock
 
   if expected_sha256 is None:
     raise ValueError("selected catalog model has no verified digest")
@@ -120,12 +120,19 @@ def load_verified_model(cam_w: int, cam_h: int, artifact_path: Path, behavior_ve
     if prepared.sha256 != expected_sha256:
       raise ValueError("selected catalog model changed before loading")
     t1 = time.monotonic()
-    from openpilot.starpilot.models.chronos_plan import CHRONOS_RELEASES
-    if model_id in CHRONOS_RELEASES:
+    from openpilot.starpilot.models.chronos_plan import CHRONOS_RELEASES, ROAD_CONTEXT_FORMAT, road_context_release
+    release = CHRONOS_RELEASES.get(model_id)
+    row = catalog(ROOT if root is None else root).get(model_id, {}) if release is None and not chestnut else {}
+    road_context = row.get("artifact_format") == ROAD_CONTEXT_FORMAT
+    if road_context:
+      if row["artifact_sha256"] != expected_sha256:
+        raise ValueError("Road-context catalog identity changed before loading")
+      release = road_context_release(row)
+    if release is not None:
       from openpilot.starpilot.models.chronos import ChronosModelState
       if chestnut or behavior_version != "v16":
         raise ValueError("Chronos requires its on-device v16 configuration")
-      model = ChronosModelState(cam_w, cam_h, artifact_path, CHRONOS_RELEASES[model_id])
+      model = ChronosModelState(cam_w, cam_h, artifact_path, release, road_context=road_context)
     else:
       model = CatalogModelState(cam_w, cam_h, artifact_path, behavior_version, chestnut)
     if coherent_warp is not None:

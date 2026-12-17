@@ -845,10 +845,10 @@ class TestOnroadAxes(unittest.TestCase):
 
     base = self.state(True, True)
     for changes, expected in [
-      ({}, 'ACC - Chill'),
+      ({}, 'ACC'),
       ({'experimental_enabled': True}, 'ACC - End to End'),
       ({'longitudinal_active': False}, 'Always On Lateral'),
-      ({'lateral_active': False}, 'ACC - Chill'),
+      ({'lateral_active': False}, 'ACC'),
       ({'switchback_mode': True, 'traffic_mode': True}, 'Switchback Mode'),
       ({'traffic_mode': True, 'experimental_enabled': True}, 'Traffic Mode'),
       ({'longitudinal_overridden': True}, 'ACC - Override'),
@@ -979,10 +979,15 @@ class TestOnroadAxes(unittest.TestCase):
     self.assertEqual(compact._set_speed_opacity(stale, compact._last_cruise_ns + 150_000_001), 0)
     self.assertEqual(compact._set_speed_alpha.x, 0)
     torque = TorqueBarWidget()
-    with record_gpu() as gpu:
+    with record_gpu() as gpu, patch('openpilot.starpilot.ui.onroad_torque.time.monotonic', return_value=1.0) as clock:
       torque.render(rl.Rectangle(0, 0, 476, 240), active, 536)
       self.assertGreater(torque._alpha_filter.x, 0)
       gpu.frames.clear()
+      clock.return_value = 1.49
+      torque.render(rl.Rectangle(0, 0, 476, 240), stale, 536)
+      self.assertTrue(gpu.frames)
+      gpu.frames.clear()
+      clock.return_value = 1.51
       torque.render(rl.Rectangle(0, 0, 476, 240), stale, 536)
       self.assertFalse(gpu.frames)
     self.assertEqual(torque._alpha_filter.x, 0)

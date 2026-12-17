@@ -1,4 +1,5 @@
-from openpilot.system.ui.widgets.scroller import NavScroller
+# Umbra card pages, as upstream's own settings panels (developer.py) use since Project Umbra (2026-12-17).
+from openpilot.starpilot.ui.umbra.menu_rows import ReadingPage as NavScroller
 from openpilot.selfdrive.ui.mici.widgets.button import BigMultiToggle, BigToggle, GreyBigButton
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.starpilot.ui import l4_custom as settings
@@ -35,6 +36,10 @@ class L4CustomLayoutMici(NavScroller):
     self._pg_options = settings.pg_delta_options(params)
     self._pg = BigMultiToggle("pulse & glide band", [_fmt_delta(v, self._metric) for v in self._pg_options], select_callback=self._on_pg,
                               description="How far below the set speed each glide coasts before the next pulse.")
+    # Umbra card titles (the row keys above stay as they are for the icons and the settings code)
+    self._nnlc.trial_title = "NNLC steering"
+    self._bluedriver.trial_title = "BlueDriver fuel"
+    self._pg.trial_title = "Pulse & glide band"
     # comma vs you first (the driver, 2026-12-03)
     self._scroller.add_widgets([self._fuel_compare, self._nnlc, self._curve_guard, self._bluedriver, self._pg])
 

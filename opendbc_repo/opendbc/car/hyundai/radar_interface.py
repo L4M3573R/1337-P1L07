@@ -171,7 +171,7 @@ def get_radar_can_parser(CP):
   elif mrr30 or gv70:
     fields = ('STATE', 'LONG_DIST', 'LAT_DIST', 'REL_SPEED', 'REL_ACCEL')
     selected = {name: tuple(f'{i}_{f}' for i in (1, 2) for f in fields) for name, _ in messages}
-  elif radar_dbc(CP) == "hyundai_kia_mando_front_radar_generated":
+  elif g90 or radar_dbc(CP) == "hyundai_kia_mando_front_radar_generated":
     selected = {name: ('STATE', 'AZIMUTH', 'LONG_DIST', 'REL_SPEED') for name, _ in messages}
   else:
     selected = None
@@ -379,20 +379,26 @@ class RadarInterface(RadarInterfaceBase):
           self.pts.pop(addr, None)
           continue
 
-      if addr not in self.pts:
-        self.pts[addr] = structs.RadarData.RadarPoint()
-        self.pts[addr].trackId = self.track_id
+      point = self.pts.get(addr)
+      if msg['STATE'] not in (3, 4):
+        if point is None:
+          # Retain the original ID sequence without constructing an empty track.
+          self.track_id += 1
+        else:
+          del self.pts[addr]
+        continue
+
+      if point is None:
+        point = structs.RadarData.RadarPoint()
+        point.trackId = self.track_id
+        self.pts[addr] = point
         self.track_id += 1
 
-      valid = msg['STATE'] in (3, 4)
-      if valid:
-        azimuth = math.radians(msg['AZIMUTH'])
-        self.pts[addr].dRel = math.cos(azimuth) * msg['LONG_DIST']
-        self.pts[addr].yRel = 0.5 * -math.sin(azimuth) * msg['LONG_DIST']
-        self.pts[addr].vRel = msg['REL_SPEED']
-
-      else:
-        del self.pts[addr]
+      azimuth = math.radians(msg['AZIMUTH'])
+      distance = msg['LONG_DIST']
+      point.dRel = math.cos(azimuth) * distance
+      point.yRel = 0.5 * -math.sin(azimuth) * distance
+      point.vRel = msg['REL_SPEED']
 
     ret.points = list(self.pts.values())
     return ret

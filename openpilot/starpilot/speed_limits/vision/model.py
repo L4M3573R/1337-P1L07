@@ -16,6 +16,13 @@ try:
 except ImportError:  # Keep inference unavailable when OpenCV is absent.
   cv2 = None
 
+
+def require_cv2():
+  if cv2 is None:
+    raise RuntimeError('OpenCV is required for vision inference')
+  return cv2
+
+
 MIN_DETECTION_CONFIDENCE = 0.2
 PUBLISHED_CHANGE_COOLDOWN_SECONDS = 1.4
 PUBLISHED_REVERT_CONFIDENCE = 0.97
@@ -260,7 +267,7 @@ class DetectorProposal:
   confidence: float
   class_id: int
   bbox: tuple[int, int, int, int]
-  speed_limit_mph: int = 0
+  speed_limit_mph: int | None = 0
 
 @dataclass(frozen=True)
 class HistoryEntry:
@@ -305,13 +312,11 @@ class VisionModelCore:
     self.is_metric = is_metric
     self.last_classifier_reject_dominant = False
     self.net = self._load_detector_net()
-    self.classifier_net = (self._load_net("speed_limit_us_value_classifier.onnx", self.CLASSIFIER_SHA256)
-                           if load_classifier else None)
+    self.classifier_net = self._load_classifier_net() if load_classifier else None
     if not load_classifier:
       self._verified_model_path("speed_limit_us_value_classifier.onnx", self.CLASSIFIER_SHA256)
     self._validate_model_abi()
-    self.classifier_logits_layer = ("onnx_node!/model.10/linear/Gemm"
-                                    if self.classifier_net is not None and self.classifier_net.getLayerId("onnx_node!advisory/AddReject") > 0 else None)
+    self.classifier_logits_layer = self._classifier_logits_layer()
     self.detector_input_size = self.DETECTOR_SIZE
     self.classifier_input_size = self.CLASSIFIER_SIZE
     self.last_detector_forward_count = 0
@@ -352,6 +357,14 @@ class VisionModelCore:
 
   def _load_detector_net(self):
     return self._load_net("speed_limit_us_detector.onnx", self.DETECTOR_SHA256)
+
+  def _load_classifier_net(self):
+    return self._load_net("speed_limit_us_value_classifier.onnx", self.CLASSIFIER_SHA256)
+
+  def _classifier_logits_layer(self) -> str | None:
+    if self.classifier_net is not None and self.classifier_net.getLayerId("onnx_node!advisory/AddReject") > 0:
+      return "onnx_node!/model.10/linear/Gemm"
+    return None
 
   @classmethod
   def _verified_model_path(cls, name: str, expected_sha256: str) -> Path:
@@ -493,6 +506,19 @@ class VisionModelCore:
 
 
   def _is_regulatory_speed_sign(self, sign_crop):
+    cache = getattr(self, '_frame_regulatory_shapes', None)
+    if cache is None or sign_crop.dtype != np.uint8 or sign_crop.nbytes > 32768:
+      return self._detect_regulatory_shape(sign_crop)
+    key = (sign_crop.shape, sign_crop.tobytes())
+    if key not in cache:
+      value = self._detect_regulatory_shape(sign_crop)
+      if len(cache) < 40:
+        cache[key] = value
+      return value
+    return cache[key]
+
+  @staticmethod
+  def _detect_regulatory_shape(sign_crop):
     if cv2 is None:
       raise RuntimeError('OpenCV is required for vision inference')
     if sign_crop.size == 0:
@@ -661,8 +687,18 @@ class VisionModelCore:
     if cv2 is None:
       raise RuntimeError('OpenCV is required for vision inference')
     detector_shape = (self.detector_input_size, self.detector_input_size)
-    letterboxed, ratio, pad_width, pad_height = self._letterbox(frame_bgr, shape=detector_shape)
-    blob = cv2.dnn.blobFromImage(letterboxed, scalefactor=1 / 255.0, size=detector_shape, swapRB=True, crop=False)
+    cache = getattr(self, '_frame_detector_regions', None)
+    key = None if cache is None else (frame_bgr.__array_interface__['data'][0], frame_bgr.shape,
+                                      frame_bgr.strides, frame_bgr.dtype, detector_shape)
+    item = cache.get(key) if cache is not None and key is not None else None
+    if item is None:
+      letterboxed, ratio, pad_width, pad_height = self._letterbox(frame_bgr, shape=detector_shape)
+      blob = cv2.dnn.blobFromImage(letterboxed, scalefactor=1 / 255.0, size=detector_shape, swapRB=True, crop=False)
+      if cache is not None and key is not None and len(cache) < 8:
+        # Hold the view until the frame finishes so temporary ROIs cannot reuse its address.
+        cache[key] = (frame_bgr, blob, ratio, pad_width, pad_height)
+    else:
+      _, blob, ratio, pad_width, pad_height = item
     face_filter = getattr(self, '_speed_face_filter', None)
     if face_filter is not None:
       face_filter.capture_blob(blob)
@@ -781,9 +817,17 @@ class VisionModelCore:
     speed_class_count = len(US_CLASSIFIER_SPEED_VALUES)
 
     input_size = self.classifier_input_size
-    sign_crop = _primary_regulatory_panel(sign_crop)
-    padded_crop = self._square_resize(sign_crop, size=input_size)
-    blob = cv2.dnn.blobFromImage(padded_crop, scalefactor=1 / 255.0, size=(input_size, input_size), swapRB=True, crop=False)
+    cache = getattr(self, '_frame_classifier_crops', None)
+    cache_key = None
+    if cache is not None and sign_crop.dtype == np.uint8 and sign_crop.nbytes <= 32768:
+      cache_key = (input_size, sign_crop.shape, sign_crop.tobytes())
+    blob = cache.get(cache_key) if cache is not None and cache_key is not None else None
+    if blob is None:
+      sign_crop = _primary_regulatory_panel(sign_crop)
+      padded_crop = self._square_resize(sign_crop, size=input_size)
+      blob = cv2.dnn.blobFromImage(padded_crop, scalefactor=1 / 255.0, size=(input_size, input_size), swapRB=True, crop=False)
+      if cache is not None and cache_key is not None and len(cache) < 28:
+        cache[cache_key] = blob
     self.classifier_net.setInput(blob)
 
     forward_started_at = time.monotonic()
