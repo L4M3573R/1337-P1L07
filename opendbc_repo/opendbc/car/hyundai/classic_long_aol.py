@@ -83,6 +83,8 @@ def native_accepts(cp, model, param):
 
 
 def independent_buttons_qualified(cp, *, marked_only=True):
-  return bool(cp.carFingerprint in CLASSIC_LONG_IDS | REFRESH_LONG_IDS and qualified(cp, marked_only=marked_only) and
+  # 1337: not the camera-SCC Elantra Hybrid (CAMERA_LONG_IDS): it keeps the shared cruise buttons and the Park/Reverse
+  # re-arm it has been driven with; upstream 6505e9679d's refresh words still give the gas Elantra 2024 independent buttons.
+  return bool(cp.carFingerprint in (CLASSIC_LONG_IDS | REFRESH_LONG_IDS) - CAMERA_LONG_IDS and qualified(cp, marked_only=marked_only) and
               cp.alternativeExperience in ((AOL_EXPERIENCE,) if marked_only else (0, AOL_EXPERIENCE)) and
               aol_word(cp) in REFRESH_LONG_AOL_WORDS | {0xC04, 0xC05, 0xC06, 0xC44, 0xC45, 0xC46})

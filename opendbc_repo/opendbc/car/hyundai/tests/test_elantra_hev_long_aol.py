@@ -67,4 +67,6 @@ def test_stock_and_other_camera_scc_cars_are_unchanged():
   fp = gen_empty_fingerprint()
   fp[0][0x391] = 8
   elantra_gas = CarInterface.get_params(CAR.HYUNDAI_ELANTRA_2024, fp, [], True, False, False)
-  assert not classic_long_aol.qualified(elantra_gas)
+  # Upstream 6505e9679d admits the gas Elantra 2024 by its exact refresh words; it stays off our camera-SCC path.
+  assert CAR.HYUNDAI_ELANTRA_2024 not in classic_long_aol.CAMERA_LONG_IDS
+  assert classic_long_aol.qualified(elantra_gas) == (classic_long_aol.aol_word(elantra_gas) in classic_long_aol.REFRESH_LONG_AOL_WORDS)
