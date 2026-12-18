@@ -14,7 +14,7 @@ from pathlib import Path
 
 from openpilot.starpilot.efficiency.hybrid import CLUSTER_ADDR, POWER_FLOW_ADDR, decode_cluster, decode_power_flow
 from openpilot.starpilot.efficiency.ledger import Ledger, Totals, make_sample, summarize
-from openpilot.starpilot.efficiency.tank import TankState
+from openpilot.starpilot.efficiency.tank import DASH_RESET_MPG, TankState
 
 SAMPLE_PERIOD_S = 0.05
 BATTERY_ADDR = 0x595  # Elantra Hybrid: byte 2 (signed) tracks hybrid battery current; uncalibrated
@@ -42,8 +42,14 @@ def samples(files: list[Path], seed_miles: float | None = None):
   tank = TankState(miles_since_fill=seed_miles)
   last_t = -math.inf
   last_cs_t = None
+  last_mono = None
   for f in files:
     for e in LogReader(str(f), sort_by_time=True):
+      if last_mono is not None and not 0 <= e.logMonoTime - last_mono < 30e9:
+        # a new drive (the clock restarted at boot, or the comma stayed up between drives and the log has a gap): the
+        # car-refuel check compares against the last drive's end
+        tank.new_drive()
+      last_mono = e.logMonoTime
       w = e.which()
       if w == 'carParams':
         mass = e.carParams.mass
@@ -70,9 +76,9 @@ def samples(files: list[Path], seed_miles: float | None = None):
           elif c.address == CLUSTER_ADDR:
             cluster = decode_cluster(bytes(c.dat))
             if cluster is not None:
-              if tank.observe_range(cluster.range_mi):   # logs carry no fuel gauge: the range jump is all there is
-                tank.fill()
-              fuel = tank.gallons_used(cluster.avg_mpg)
+              tank.observe_cluster(cluster.avg_mpg, cluster.range_mi)   # logs carry no gauge: the car's refuel reset
+              if cluster.range_mi > 0 and cluster.avg_mpg < DASH_RESET_MPG:
+                fuel = tank.gallons_used(cluster.avg_mpg)
       elif w == 'carState':
         cs = e.carState
         t = e.logMonoTime / 1e9

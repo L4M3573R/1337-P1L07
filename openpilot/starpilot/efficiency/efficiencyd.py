@@ -111,7 +111,12 @@ class Recorder:
     if flow is not None:
       self.flow = flow
     if cluster is not None:
-      self.tank.observe_range(cluster.range_mi)   # recorded only: the range jumps 50+ mi on its own (fills: tank.py)
+      before = replace(self.tank)
+      if self.tank.observe_cluster(cluster.avg_mpg, cluster.range_mi):   # the car's own refuel reset (tank.py)
+        self.fuel_gal = 0.0
+        self._filled(before)
+      if cluster.range_mi <= 0 or cluster.avg_mpg >= tank_store.DASH_RESET_MPG:
+        return   # the car-off frame or the blanked average: no figure to take the fuel from
       # Gallons so far = miles since the fill-up / dash average. The dash refreshes its average about
       # every 10 s; between refreshes this advances at the current average, and each refresh corrects it.
       self.last_avg_mpg = cluster.avg_mpg
