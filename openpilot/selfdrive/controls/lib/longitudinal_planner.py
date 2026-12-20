@@ -46,6 +46,7 @@ from openpilot.starpilot.longitudinal.enhanced_stop import StopPlan
 from openpilot.starpilot.longitudinal.enhanced_stop_braking import distance_target, eligible as distance_braking_eligible, kona_eligible, model_approach_target
 from openpilot.starpilot.longitudinal.follow_jerk import FollowJerk
 from openpilot.starpilot.longitudinal.standing_gap import closer_gap_m
+from openpilot.starpilot.longitudinal.clear_road_cruise import ClearRoadCruise
 from openpilot.starpilot.longitudinal.highlander_cruise import owner_for as highlander_cruise_owner
 from openpilot.starpilot.longitudinal.lead_takeoff import LeadTakeoff, project as project_takeoff
 from openpilot.starpilot.longitudinal.hkg_vision_stop import owner_for as vision_stop_owner
@@ -170,6 +171,8 @@ class LongitudinalPlanner:
     self.personality_accel_boost = PersonalityAccelBoost(dt)
     self.personality_boost_scale = 1.0
     self.encouragement = Encouragement()
+    # 1337: the Elantra speeds up on its cruise acceleration on a clear road in full-time Experimental (2026-12-19)
+    self.clear_road = ClearRoadCruise() if closer_gap_m(CP) > 0 else None
     self.plan_drive_id = 0
     self.throttle_gate = ModelThrottleGate()
     self.ioniq6_throttle_gate_enabled = ioniq6_long_eligible(CP)
@@ -656,6 +659,21 @@ class LongitudinalPlanner:
       encouraged_model = max(personality_model, encouraged_model)
     manual_model = self.accel_boost.update(sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise)
     output_a_target_e2e = output_a_target_e2e + curve_offset if curve_offset < 0.0 else max(manual_model, encouraged_model)
+    if self.clear_road is not None:
+      output_a_target_e2e = self.clear_road.update(
+        enabled=bool(e2e_active and not reset_state and not self.fcw and self.allow_throttle and
+                     not self.force_stop_plan.forcing and not self.force_stop_plan.should_stop and
+                     not self.force_stop_plan.approach_distance_m and not sm['controlsState'].forceDecel and
+                     not (output_should_stop_mpc or output_should_stop_e2e or cruise_should_stop) and
+                     curve.effective_mps is None and curve_offset >= 0.0 and traffic_mode is not True and
+                     cs.canValid and not (cs.canTimeout or cs.gasPressed or cs.brakePressed or cs.standstill) and
+                     self.mpc.solution_status == 0),
+        v_ego=v_ego, target_mps=v_cruise, model_accel=float(output_a_target_e2e),
+        model_stop=bool(sm['modelV2'].action.shouldStop), model_speeds=sm['modelV2'].velocity.x,
+        model_times=ModelConstants.T_IDXS, cruise_accel=float(self.a_cruise), mpc_accel=float(output_a_target_mpc),
+        lateral_accel=(v_ego ** 2 * steer_angle_without_offset * CV.DEG_TO_RAD / (self.CP.steerRatio * self.CP.wheelbase)
+                       if self.CP.steerRatio > 0 and self.CP.wheelbase > 0 else math.inf),
+        leads=(sm['radarState'].leadOne, sm['radarState'].leadTwo), dt=self.dt)
 
     # Start using regen while the model still has room in its slowing trajectory.
     if (self.bolt_regen_preview and e2e_active and profile_eligible and not reset_state and

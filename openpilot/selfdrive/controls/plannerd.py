@@ -267,6 +267,7 @@ def starpilot_main():
   queue_stand_gap = stand_gap_m(CP)
   queue_creep = QueueCreep() if CP.openpilotLongitudinalControl and queue_stand_gap < STOCK_STAND_GAP_M else None
   queue_creep_log = ChangeLog('queue_creep', min_gap_s=0.5)
+  clear_road_log = ChangeLog('clear_road', min_gap_s=1.0)   # 1337: why the cruise acceleration does or does not lead
   if force_stop_owner is not None:
     force_stop_owner.policy.lead_stop_gap_m = queue_stand_gap
   from openpilot.starpilot.efficiency.experiment_host import ExperimentHost
@@ -516,6 +517,13 @@ def starpilot_main():
           except Exception as e:
             queue_creep.reset()
             log_error('queue_creep', e)
+        if longitudinal_planner.clear_road is not None:
+          try:
+            clear_road_log.observe({'state': longitudinal_planner.clear_road.reason}, {
+              'v_mph': round(float(sm['carState'].vEgo) * 2.237, 1),
+              'set_mph': round(float(sm['carState'].vCruise) * 0.6214, 1)})
+          except Exception as e:
+            log_error('clear_road', e)
         if traffic_owner is not None:
           traffic_profile_ready, traffic_profile_reason = traffic_profile_status(
             traffic_mode, profile_tuning, longitudinal_planner.last_profile,

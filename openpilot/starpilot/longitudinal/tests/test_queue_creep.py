@@ -277,3 +277,45 @@ def test_the_queue_mark_lasts_only_for_this_stop():
   creep.update(frame(0, hold=False))
   assert not creep.queue
 
+
+
+def model_flicker(lead_at, seconds, start_gap):
+  """Full-time Experimental since the 2026-12-17 merge: the driving model holds its stop only while the car stands, lets
+  go the moment it moves, and then brakes toward its own stop point farther back (-1 m/s2). The planner hook's rule:
+  a roll-up under way wins over that braking. Returns the trace and how many times the car came to a stand."""
+  creep, x, v, trace, stands = QueueCreep(), 0.0, 0.0, [], 0
+  for i in range(int(seconds / STEP)):
+    lead_x, lead_v = lead_at(i * STEP)
+    hold = v < 0.01
+    planner = -1.0   # holding: brakes to a stand; let go: brakes toward its own stop point
+    a = creep.update(frame(i, hold=hold, v_ego=v, standstill=v < 0.01, lead_m=start_gap + lead_x - x, lead_mps=lead_v))
+    if a is not None and not hold and planner >= a:
+      a = None
+    was_moving = v > 0.0
+    v = max(0.0, v + (a if a is not None else planner) * STEP)
+    stands += was_moving and v == 0.0
+    x += v * STEP
+    trace.append((i * STEP, start_gap + lead_x - x, v, a, x))
+  return trace, stands
+
+
+def test_the_model_letting_go_of_its_stop_does_not_cut_a_roll_up_into_inches():
+  # 2026-12-18 (first drives after CEM was retired): "it'll stop fairly far behind, when it moves up it goes for like a
+  # few inches then brakes, then moves up a few inches then brakes instead of just moving up"
+  for start_gap, lead in ((9.0, lambda t: (0.0, 0.0)), (GAP + 0.5, hop(0.0, 4.0)), (GAP, hop(0.0, 9.0, speed=2.0))):
+    trace, stands = model_flicker(lead, 25, start_gap)
+    assert stands == 1, (start_gap, stands)                                       # one roll-up, one stop at the end
+    assert trace[-1][2] == 0.0 and GAP - 0.2 <= trace[-1][1] <= GAP + DONE_OVER_M + 0.05, (start_gap, trace[-1])
+    assert max(v for _, _, v, *_ in trace) <= MAX_SPEED_MPS + 1e-6
+
+
+def test_with_no_stop_held_a_lead_that_drives_off_is_the_planners_and_a_line_hold_is_never_rolled():
+  creep = QueueCreep()
+  for i in range(40):   # under way behind a lead standing 6 m further on
+    creep.update(frame(i, lead_m=GAP + 6.0))
+  assert creep.active
+  assert creep.update(frame(40, hold=False, v_ego=0.5, standstill=False, lead_m=GAP + 6.0, lead_mps=5.0)) is None
+  assert creep.reason == 'lead drove off' and creep.rest_m is None
+  creep = QueueCreep()
+  assert all(creep.update(frame(i, lead_m=GAP + 6.0, line_hold=True)) is None for i in range(40))
+  assert creep.reason == 'line hold'

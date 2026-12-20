@@ -31,6 +31,12 @@ FEATURES = [
     ('openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.py', r'closer_stopped_gap_m'),
     (STARPILOT + 'longitudinal/enhanced_stop.py', r'self\.lead_stop_gap_m')],
    [STARPILOT + 'longitudinal/tests/test_queue_creep.py', STARPILOT + 'longitudinal/tests/test_standing_gap_sim.py']),
+  ('Full-time Experimental (2026-12-19): the cruise acceleration takes a clear road up to the set speed; a queue roll-up '
+   'under way survives the model letting go of its stop',
+   [(STARPILOT + 'longitudinal/clear_road_cruise.py', r'class ClearRoadCruise'),
+    ('openpilot/selfdrive/controls/lib/longitudinal_planner.py', r'self\.clear_road\.update'),
+    (STARPILOT + 'longitudinal/queue_creep.py', r'if not f\.hold and not self\.active')],
+   [STARPILOT + 'longitudinal/tests/test_clear_road_cruise.py', STARPILOT + 'longitudinal/tests/test_queue_creep.py']),
   ('OS images download from the home Unraid box first, upstream servers as fallbacks',
    [('scripts/agnos_mirror.py', r'MIRROR = '), ('openpilot/common/hardware/comma/agnos.json', r'"url": "http://100\.127\.177\.42:8791/system-')],
    ['openpilot/common/hardware/comma/tests/test_agnos_mirror.py']),

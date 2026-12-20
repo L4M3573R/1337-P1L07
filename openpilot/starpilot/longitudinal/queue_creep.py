@@ -57,6 +57,13 @@ SLOWING_MPS = 0.4          # 0.9 mph slower than the fastest of its creep
 QUEUE_FOLLOW_MAX_M = 25.0
 QUEUE_HOP_MAX_M = 25.0
 MAX_GAP_NS = 150_000_000   # samples further apart than this start over
+# Full-time Experimental (2026-12-17 merge, CEM retired upstream): the stop is now the driving model's own shouldStop,
+# not CEM's committed light hold, and the model lets go of it the moment the car moves. A roll-up that ended with the
+# hold went a few inches, the model's braking toward its own (farther back) stop point took over, the car stood, the
+# model held again, and again: "goes for like a few inches then brakes, then moves up a few inches then brakes"
+# (driver, 2026-12-18). The hold now only STARTS a roll-up; one under way runs to the standing gap through the model's
+# flicker, handing back to the planner only when the lead drives off (faster than a creep) or the planner itself
+# wants to go faster.
 
 
 @dataclass(frozen=True)
@@ -75,6 +82,7 @@ class Frame:
   lead_mps: float
   lead_lateral_m: float
   stand_gap_m: float
+  line_hold: bool = False    # a stop sign or a manual Force Stop holds at a line: never rolled past
 
 
 class QueueCreep:
@@ -110,7 +118,9 @@ class QueueCreep:
     if not 0 < dt_ns <= MAX_GAP_NS:
       self._stop('stale', forget=True)
       dt_ns = 0
-    if not f.hold:
+    if f.line_hold:
+      return self._stop('line hold', forget=True)
+    if not f.hold and not self.active:
       return self._stop('no hold', forget=True)
     if not f.engaged or f.pedal or not f.drive_gear:
       return self._stop('driver or not engaged', forget=True)
@@ -141,6 +151,8 @@ class QueueCreep:
         self.refused = True
       elif not self.refused:
         self.rest_m, self.advanced_m = f.lead_m, 0.0
+    if not f.hold and not resting and f.lead_mps > FOLLOW_MAX_LEAD_MPS:
+      return self._stop('lead drove off', forget=True)   # no stop held and the lead is leaving: the planner follows it
     if self.refused:
       return self._stop('lead moved too far to follow')
     if self.rest_m is None:
@@ -177,7 +189,7 @@ def frame_from(sm, cp, planner, detector, *, now_ns: int, stand_gap: float, forc
     line_hold = any(getattr(owner, 'standstill_reason', None) in ('sign', 'manual') or getattr(owner, 'sign_confirmed', False)
                     for owner in (detector, force_stop) if owner is not None)
     return Frame(
-      now_ns=now_ns, hold=bool(planner.output_should_stop is True and not line_hold),
+      now_ns=now_ns, hold=bool(planner.output_should_stop is True and not line_hold), line_hold=bool(line_hold),
       v_ego=float(car.vEgo), standstill=bool(car.standstill),
       drive_gear=car.gearShifter == structs.CarState.GearShifter.drive,
       pedal=bool(car.gasPressed or car.brakePressed),
@@ -198,6 +210,8 @@ def apply(owner: QueueCreep, sm, cp, planner, detector, *, now_ns: int, stand_ga
   accel = owner.update(frame)
   if accel is None:
     return False
+  if not frame.hold and planner.output_a_target >= accel:
+    return False   # the model let go of its stop and goes at least as fast: it drives, the roll-up stays ready
   planner.output_should_stop = False
   planner.output_a_target = float(accel)
   return True
