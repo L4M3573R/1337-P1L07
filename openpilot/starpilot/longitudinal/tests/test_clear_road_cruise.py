@@ -74,3 +74,24 @@ def test_it_carries_on_closer_to_the_set_speed_than_it_starts():
   assert step(owner, v=44.0 * MPH, target_mps=45 * MPH) == 0.0 and owner.reason == 'at the set speed'   # 1 mph under: not yet
   step(owner)
   assert step(owner, v=44.0 * MPH, model_speeds=steady(44.0 * MPH)) > 0.0                             # under way: on to the set speed
+
+
+def test_a_model_forecast_trailing_the_boosted_car_is_not_a_plan_to_slow():
+  """2026-12-21: the boost ran the car ahead of the model's own speed estimate, the forecast read as 'slowing' against
+  the car's speed and the boost cut out every second (14 -> 38 mph in 18 s). The forecast is judged against itself."""
+  owner, v, cuts = ClearRoadCruise(), 15 * MPH, 0
+  for _ in range(int(20 / DT)):
+    lag = 1.0   # the model's plan starts 1 m/s under the real speed and rises gently
+    plan = [v - lag + 0.3 * t for t in TIMES]
+    a = step(owner, v=v, model_speeds=plan, cruise_accel=min(1.2, 0.6 * (45 * MPH - v)), model_accel=0.3)
+    cuts += owner.reason == 'model plans to slow'
+    v += a * DT
+  assert cuts == 0
+  assert 45 * MPH - v < 1.0
+
+
+def test_a_forecast_that_rises_then_falls_is_a_plan_to_slow():
+  owner = ClearRoadCruise()
+  rise_then_fall = [35 * MPH, 36 * MPH, 37 * MPH, 36 * MPH, 34 * MPH, 33 * MPH, 33 * MPH, 33 * MPH, 33 * MPH]
+  assert step(owner, model_speeds=rise_then_fall) == 0.0
+  assert owner.reason == 'model plans to slow'

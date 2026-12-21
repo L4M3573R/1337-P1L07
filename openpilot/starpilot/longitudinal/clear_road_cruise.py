@@ -9,7 +9,8 @@ pulse), and only lights, stops and slower or stopped cars handed the speed to th
 
 This gives the cruise acceleration back while the road is clear by the model's own reading:
 - the model neither stops nor brakes (desiredAcceleration >= MAX_MODEL_BRAKE) and its speed forecast for the next
-  FORECAST_S does not drop more than MAX_FORECAST_DROP_MPS (no light, sign, curve or traffic it is slowing for)
+  FORECAST_S does not fall more than MAX_FORECAST_DROP_MPS from its own peak (forecast_drop: no light, sign, curve or
+  traffic it is slowing for)
 - no lead within max(LEAD_CLEAR_M, LEAD_CLEAR_S of our speed); nearer ones stay with the follow planner and model
 - at least START_GAP_MPS under the target, at MIN_SPEED_MPS or more, steering gently
 - the planner's own blocks (driver pedals, Force Stop and its approach, stop decisions, curve speed, traffic mode,
@@ -31,6 +32,19 @@ MAX_LATERAL_ACCEL = 1.0      # m/s2: bends are the model's and the curve control
 LEAD_CLEAR_M = 60.0
 LEAD_CLEAR_S = 4.0
 RAMP_MPS3 = 1.0
+
+
+def forecast_drop(speeds) -> float:
+  """How far the model's own speed forecast falls from its highest point so far (m/s): a plan to slow down.
+
+  Measured against the forecast itself, never against the car's speed: the forecast starts from the model's idea of
+  the speed now, and while this boost works the car runs ahead of it, so 'under the car's speed' read as 'plans to
+  slow' and cut the boost every second (2026-12-21 drive: 64 cuts against 37 boosts, 14 -> 38 mph in 18 s)."""
+  peak, drop = -math.inf, 0.0
+  for s in speeds:
+    peak = max(peak, s)
+    drop = max(drop, peak - s)
+  return drop
 
 
 class ClearRoadCruise:
@@ -69,7 +83,7 @@ class ClearRoadCruise:
       ahead = [float(s) for s, t in zip(model_speeds, model_times, strict=False) if t <= FORECAST_S]
     except (TypeError, ValueError):
       ahead = []
-    if len(ahead) < 2 or not all(math.isfinite(s) for s in ahead) or min(ahead) < v_ego - MAX_FORECAST_DROP_MPS:
+    if len(ahead) < 2 or not all(math.isfinite(s) for s in ahead) or forecast_drop(ahead) > MAX_FORECAST_DROP_MPS:
       return self._off(model_accel, 'model plans to slow')
     clear_m = max(LEAD_CLEAR_M, LEAD_CLEAR_S * v_ego)
     try:
