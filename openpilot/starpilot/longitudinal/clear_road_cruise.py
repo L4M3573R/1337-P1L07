@@ -11,26 +11,34 @@ This gives the cruise acceleration back while the road is clear by the model's o
 - the model neither stops nor brakes (desiredAcceleration >= MAX_MODEL_BRAKE) and its speed forecast for the next
   FORECAST_S does not fall more than MAX_FORECAST_DROP_MPS from its own peak (forecast_drop: no light, sign, curve or
   traffic it is slowing for)
-- no lead within max(LEAD_CLEAR_M, LEAD_CLEAR_S of our speed); nearer ones stay with the follow planner and model
-- at least START_GAP_MPS under the target, at MIN_SPEED_MPS or more, steering gently
+- no lead near: full strength beyond max(LEAD_CLEAR_M, LEAD_CLEAR_S of our speed), fading to nothing at
+  max(LEAD_NEAR_M, LEAD_NEAR_S); a lead we are closing on counts as nearer by LEAD_CLOSING_S of the closing speed
+- at least START_GAP_MPS under the target, at MIN_SPEED_MPS or more, steering gently (fading out toward a bend)
 - the planner's own blocks (driver pedals, Force Stop and its approach, stop decisions, curve speed, traffic mode,
   FCW) are passed in as `enabled`
 
 The result never exceeds the follow planner (MPC) or the cruise acceleration, and every later bound (fuel experiment,
 acceleration ceiling) still applies. It rises toward the cruise acceleration at RAMP_MPS3 so taking over is not a
-jolt, and gives way to the model at once the moment any condition fails.
+jolt, and gives way to the model at once the moment any condition fails. The lead, bend and set-speed limits fade
+instead of switching: as switches they pumped the gas (2026-12-21 bookmark: 43 mph, lead 77 m ahead, the 4 s line at
+77 m; speeding up put the lead inside it, slowing put it outside, 0 <-> +0.75 m/s2 every second).
 """
 import math
 
 MIN_SPEED_MPS = 4.5          # 10 mph: launches stay with the model and the takeoff logic
 START_GAP_MPS = 0.9          # 2 mph under the target before it takes over
 END_GAP_MPS = 0.3            # ...and it keeps going until within this
+END_FADE_MPS = 0.3           # fading out over the last bit before END_GAP_MPS
 MAX_MODEL_BRAKE = -0.3       # the model braking harder than this has a reason: it keeps the car
 FORECAST_S = 4.0
 MAX_FORECAST_DROP_MPS = 0.5
 MAX_LATERAL_ACCEL = 1.0      # m/s2: bends are the model's and the curve controller's
-LEAD_CLEAR_M = 60.0
+BEND_FADE_FROM = 0.7         # m/s2: fading out from here to MAX_LATERAL_ACCEL
+LEAD_CLEAR_M = 60.0          # full strength with the lead beyond this and LEAD_CLEAR_S
 LEAD_CLEAR_S = 4.0
+LEAD_NEAR_M = 45.0           # nothing with the lead within this or LEAD_NEAR_S
+LEAD_NEAR_S = 3.0
+LEAD_CLOSING_S = 4.0
 RAMP_MPS3 = 1.0
 
 
@@ -45,6 +53,26 @@ def forecast_drop(speeds) -> float:
     peak = max(peak, s)
     drop = max(drop, peak - s)
   return drop
+
+
+def fade(value: float, none_at: float, full_at: float) -> float:
+  """0 at none_at, 1 at full_at, straight between, clamped outside."""
+  return min(1.0, max(0.0, (value - none_at) / (full_at - none_at)))
+
+
+def lead_share(leads, v_ego: float) -> float:
+  """How much of the boost the leads leave (0..1). Raises on a lead that cannot be read."""
+  near = max(LEAD_NEAR_M, LEAD_NEAR_S * v_ego)
+  clear = max(LEAD_CLEAR_M, LEAD_CLEAR_S * v_ego)
+  share = 1.0
+  for lead in leads:
+    if lead.present:
+      distance, closing = float(lead.dRel), v_ego - float(lead.vLead)
+      if not (math.isfinite(distance) and math.isfinite(closing)):   # before max(): max(0.0, nan) is 0.0
+        raise ValueError('lead not finite')
+      room = distance - LEAD_CLOSING_S * max(0.0, closing)
+      share = min(share, fade(room, near, clear))
+  return share
 
 
 class ClearRoadCruise:
@@ -85,12 +113,14 @@ class ClearRoadCruise:
       ahead = []
     if len(ahead) < 2 or not all(math.isfinite(s) for s in ahead) or forecast_drop(ahead) > MAX_FORECAST_DROP_MPS:
       return self._off(model_accel, 'model plans to slow')
-    clear_m = max(LEAD_CLEAR_M, LEAD_CLEAR_S * v_ego)
     try:
-      if any(lead.present and float(lead.dRel) < clear_m for lead in leads):
-        return self._off(model_accel, 'lead')
+      share = lead_share(leads, v_ego)
     except (AttributeError, TypeError, ValueError):
       return self._off(model_accel, 'bad input')
+    if share <= 0.0:
+      return self._off(model_accel, 'lead')
+    share *= fade(abs(lateral_accel), MAX_LATERAL_ACCEL, BEND_FADE_FROM)
+    share *= fade(target_mps - v_ego, END_GAP_MPS, END_GAP_MPS + END_FADE_MPS)
     goal = min(cruise_accel, mpc_accel)
     if goal <= model_accel:
       self.active = True
@@ -98,6 +128,6 @@ class ClearRoadCruise:
       self.reason = 'model fast enough'
       return model_accel
     self.active = True
-    self.extra = min(goal - model_accel, self.extra + RAMP_MPS3 * max(dt, 0.0))
+    self.extra = min(share * (goal - model_accel), self.extra + RAMP_MPS3 * max(dt, 0.0))
     self.reason = 'cruise to set speed'
     return model_accel + self.extra

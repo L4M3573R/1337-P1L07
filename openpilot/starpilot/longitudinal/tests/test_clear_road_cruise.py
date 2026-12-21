@@ -3,7 +3,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from openpilot.starpilot.longitudinal.clear_road_cruise import (END_GAP_MPS, LEAD_CLEAR_M, MAX_MODEL_BRAKE, RAMP_MPS3,
+from openpilot.starpilot.longitudinal.clear_road_cruise import (END_GAP_MPS, LEAD_NEAR_M, MAX_MODEL_BRAKE, RAMP_MPS3,
                                                                 ClearRoadCruise)
 
 MPH = 0.44704
@@ -51,7 +51,7 @@ def test_a_sim_car_reaches_the_set_speed_where_the_model_alone_sticks_10_mph_und
   ({'lateral_accel': 1.2}, 'bend'),
   ({'model_speeds': [35 * MPH, 34 * MPH, 33 * MPH, 31 * MPH, 29 * MPH, 27 * MPH, 25 * MPH, 22 * MPH, 20 * MPH]}, 'model plans to slow'),
   ({'model_speeds': []}, 'model plans to slow'),
-  ({'leads': (NS(present=True, dRel=LEAD_CLEAR_M - 5), NO_LEAD)}, 'lead'),
+  ({'leads': (NS(present=True, dRel=LEAD_NEAR_M - 5, vLead=35 * MPH), NO_LEAD)}, 'lead'),
   ({'cruise_accel': float('nan')}, 'bad input'),
 ])
 def test_it_leaves_the_model_alone_whenever_the_road_is_not_clear(kw, reason):
@@ -65,7 +65,7 @@ def test_it_leaves_the_model_alone_whenever_the_road_is_not_clear(kw, reason):
 
 def test_a_far_lead_does_not_count_and_a_faster_model_is_kept():
   owner = ClearRoadCruise()
-  assert step(owner, leads=(NS(present=True, dRel=120.0), NO_LEAD)) > 0
+  assert step(owner, leads=(NS(present=True, dRel=120.0, vLead=35 * MPH), NO_LEAD)) > 0
   assert step(owner, model_accel=1.3) == 1.3 and owner.reason == 'model fast enough'
 
 
@@ -95,3 +95,56 @@ def test_a_forecast_that_rises_then_falls_is_a_plan_to_slow():
   rise_then_fall = [35 * MPH, 36 * MPH, 37 * MPH, 36 * MPH, 34 * MPH, 33 * MPH, 33 * MPH, 33 * MPH, 33 * MPH]
   assert step(owner, model_speeds=rise_then_fall) == 0.0
   assert owner.reason == 'model plans to slow'
+
+
+def pumps(accels):
+  """How often the acceleration swings by more than 0.3 m/s2 and back: the driver's 'press the gas and release'."""
+  count, low, high, rising = 0, accels[0], accels[0], None
+  for a in accels:
+    low, high = min(low, a), max(high, a)
+    if rising is not False and high - a > 0.3:
+      count, low, rising = count + 1, a, False
+    elif rising is not True and a - low > 0.3:
+      high, rising = a, True
+  return count
+
+
+def test_a_lead_at_the_edge_of_clear_does_not_pump_the_gas():
+  """2026-12-21 bookmark: 40-47 mph on a 50 set behind a car 70-85 m ahead; the boost switched on and off every second."""
+  owner, v, gap, out = ClearRoadCruise(), 40 * MPH, 72.0, []
+  for i in range(int(40 / DT)):
+    v_lead = min(48.0, 45.0 + 0.2 * i * DT) * MPH
+    out.append(step(owner, v=v, target_mps=50.3 * MPH, model_accel=0.05, cruise_accel=0.8, mpc_accel=0.8,
+                    leads=(NS(present=True, dRel=gap, vLead=v_lead), NO_LEAD)))
+    v += out[-1] * DT
+    gap += (v_lead - v) * DT
+  assert pumps(out) <= 1
+  assert max(abs(b - a) for a, b in zip(out, out[1:], strict=False)) <= RAMP_MPS3 * DT + 1e-6
+  assert v > 45 * MPH                                                                                    # and it still speeds up
+
+
+def test_a_lead_we_are_closing_on_counts_as_nearer():
+  v = 40 * MPH
+  same, closing = ClearRoadCruise(), ClearRoadCruise()
+  for _ in range(40):
+    kept = step(same, v=v, leads=(NS(present=True, dRel=75.0, vLead=v), NO_LEAD))
+    less = step(closing, v=v, leads=(NS(present=True, dRel=75.0, vLead=v - 6.0), NO_LEAD))
+  assert kept == pytest.approx(1.0) and less == 0.0 and closing.reason == 'lead'
+
+
+def test_a_bend_and_the_set_speed_fade_the_boost_instead_of_switching_it():
+  for sweep in ([{'lateral_accel': 0.6 + 0.005 * i} for i in range(100)],
+                [{'v': (44.99 - 0.0225 * i) * MPH, 'target_mps': 45 * MPH} for i in range(100)][::-1]):
+    owner = ClearRoadCruise()
+    for _ in range(40):
+      step(owner, **sweep[0])
+    out = [step(owner, **kw) for kw in sweep]
+    assert out[0] == pytest.approx(1.0) and out[-1] == 0.0
+    assert max(a - b for a, b in zip(out, out[1:], strict=False)) < 0.05
+
+
+@pytest.mark.parametrize('lead', [NS(present=True, dRel=float('nan'), vLead=15.0), NS(present=True, dRel=100.0, vLead=float('nan'))])
+def test_a_lead_that_cannot_be_read_stops_the_boost(lead):
+  owner = ClearRoadCruise()
+  step(owner)
+  assert step(owner, leads=(lead, NO_LEAD)) == 0.0 and owner.reason == 'bad input'
