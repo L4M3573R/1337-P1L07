@@ -85,15 +85,54 @@ def set_bluedriver(enabled: bool, root: Path | None = None) -> None:
   _write_json((storage_root() if root is None else root) / 'bluedriver' / 'config.json', {'enabled': bool(enabled)})
 
 
+BLUEDRIVER_PROBLEMS = {
+  # the scanner connects and acknowledges, but never answers (2026-12-11: 9 days unnoticed, no fuel numbers)
+  'silent': "BlueDriver stuck{since}: unplug it 10 s, plug back in",
+  'unreachable': "BlueDriver not found{since}: is it plugged in?",
+  'unpaired': "BlueDriver not paired: pair it in the minute after plugging it in",
+}
+
+
+def bluedriver_problem(root: Path | None = None) -> str | None:
+  """One line for the "comma vs you" tile when logging is on but the scanner gives no fuel, else None.
+
+  bluedriverd writes status.json (bluedriverd.LinkStatus) only while the car is on, after a few failed tries in a row."""
+  import time
+  base = (storage_root() if root is None else root) / 'bluedriver'
+  if not bluedriver_enabled(root):
+    return None
+  doc = _read_json(base / 'status.json')
+  text = BLUEDRIVER_PROBLEMS.get(doc.get('state')) if doc and doc.get('version') == 1 else None
+  if text is None:
+    return None
+  last = doc.get('last_answer')
+  if not isinstance(last, (int, float)) or not math.isfinite(last):
+    try:   # before status.json existed: the newest drive log the scanner filled
+      last = max(p.stat().st_mtime for p in (base / 'drives').glob('*.csv'))
+    except (OSError, ValueError):
+      last = None
+  when = ""
+  if last is not None and last > 0:
+    t = time.localtime(last)
+    when = f" since {time.strftime('%b', t)} {t.tm_mday}"
+  return text.format(since=when)
+
+
 def fuel_comparison(root: Path | None = None) -> str:
-  """This tank's comma against all of the driver's driving on matching roads (BlueDriver fuel); resets at each fill-up."""
+  """This tank's comma against all of the driver's driving on matching roads (BlueDriver fuel); resets at each fill-up.
+  A stuck or missing BlueDriver goes first: without it this tank collects no fuel to compare."""
   from openpilot.starpilot.efficiency import tank as tank_store
   from openpilot.starpilot.efficiency.compare import tank_headline
   try:
+    problem = bluedriver_problem(root)
+  except Exception:
+    problem = None
+  try:
     base = None if root is None else root / 'efficiency'
-    return tank_headline(base, tank_store.load(None if base is None else base / 'tank.json'))
+    text = tank_headline(base, tank_store.load(None if base is None else base / 'tank.json'))
   except Exception:  # a settings page must never fail on a damaged ledger
-    return "unavailable"
+    text = "unavailable"
+  return text if problem is None else f"{problem}\n{text}"
 
 
 class FuelHeadline:
@@ -105,7 +144,7 @@ class FuelHeadline:
   last answer at once (kept in a small file, so also right after a restart) and a background thread works out a new
   one only when the stored drives or the tank have changed."""
   WAITING = "working it out..."
-  RECHECK_S = 2.0      # how often the stored drives are looked at for a change (three file stats)
+  RECHECK_S = 2.0      # how often the stored drives are looked at for a change (five file stats)
   RECOMPUTE_S = 30.0   # a drive being recorded changes the store often: not more often than this
 
   def __init__(self, root: Path | None = None, compute=None):
@@ -126,7 +165,8 @@ class FuelHeadline:
   def _store_stamp(self) -> list:
     base = self._base() / 'efficiency'
     out = []
-    for path in (base / 'drives', base / 'tank.json', base / 'tank_history.json'):
+    for path in (base / 'drives', base / 'tank.json', base / 'tank_history.json',
+                 self._base() / 'bluedriver' / 'status.json', self._base() / 'bluedriver' / 'config.json'):
       try:
         out.append(path.stat().st_mtime_ns)
       except OSError:

@@ -153,6 +153,74 @@ def prune(drives: Path, keep: int = MAX_DRIVE_LOGS) -> None:
     old.unlink(missing_ok=True)
 
 
+STATUS_VERSION = 1
+
+
+def wall_now() -> float:
+  """Wall-clock seconds on purpose: the tile shows the driver the day the scanner last answered."""
+  return time.time_ns() * 1e-9
+
+STATUS_AFTER_FAILURES = 3   # failed tries in a row (about a minute and a half with the back-off) before the tile is told
+
+
+def classify(error: BaseException) -> str:
+  """What a failed try says about the scanner, for the settings tile."""
+  text = str(error)
+  if 'did not answer' in text or 'stopped answering' in text:
+    # Its Bluetooth connects and acknowledges each command, but no reply ever comes, not even to its own identify
+    # (LMI, which never reaches the car): the scanner's firmware is stuck and only a power cycle clears it.
+    # 2026-12-11 it stopped mid-drive and stayed so for 9 days, with nothing on the screen to say so.
+    return 'silent'
+  if 'no bonded' in text:
+    return 'unpaired'
+  return 'unreachable'
+
+
+class LinkStatus:
+  """<root>/status.json: whether the scanner answers, since when it has not, and when it last did (wall clock).
+
+  Written only when that changes (and when a working link drops), never once a second; this process runs only while
+  the car is on, so a scanner that sleeps with the car off is never reported."""
+
+  def __init__(self, root: Path, wall=wall_now):
+    self.path, self.wall = root / 'status.json', wall
+    try:
+      doc = json.loads(self.path.read_bytes())
+    except (OSError, ValueError):
+      doc = None
+    doc = doc if isinstance(doc, dict) and doc.get('version') == STATUS_VERSION else {}
+    self.state = doc.get('state') if isinstance(doc.get('state'), str) else None
+    self.since = doc.get('since') if isinstance(doc.get('since'), (int, float)) else None
+    self.last_answer = doc.get('last_answer') if isinstance(doc.get('last_answer'), (int, float)) else None
+    self.failures = 0
+
+  def answering(self) -> None:
+    now = self.wall()
+    self.failures, self.last_answer = 0, now
+    if self.state != 'answering':
+      self.state, self.since = 'answering', now
+      self._write()
+
+  def lost(self, error: BaseException, was_answering: bool) -> None:
+    now = self.wall()
+    self.failures = 0 if was_answering else self.failures + 1
+    changed = was_answering
+    if was_answering:
+      self.last_answer = now
+    kind = classify(error)
+    if self.failures >= STATUS_AFTER_FAILURES and self.state != kind:
+      self.state, self.since, changed = kind, now, True
+    if changed:
+      self._write()
+
+  def _write(self) -> None:
+    try:
+      write_json_atomic(self.path, {'version': STATUS_VERSION, 'state': self.state, 'since': self.since,
+                                    'last_answer': self.last_answer})
+    except OSError:
+      pass
+
+
 def is_bonded_scanner(device: dict | None) -> bool:
   """A BlueZ Device1 property set (name -> Variant) that is a paired BlueDriver."""
   if not device:
@@ -277,8 +345,9 @@ async def poll(link, session: Session, clock=time.monotonic, should_run=lambda: 
     cycle += 1
 
 
-async def run(root: Path, drive_id: str, log) -> None:
+async def run(root: Path, drive_id: str, log, link_factory=None, wall=wall_now) -> None:
   session = Session(root, drive_id)
+  status = LinkStatus(root, wall)
   attempt = 0
   checked = False
   try:
@@ -287,9 +356,12 @@ async def run(root: Path, drive_id: str, log) -> None:
         session.maybe_write(time.monotonic())
         await asyncio.sleep(5)
         continue
-      link = Link()
+      link = Link() if link_factory is None else link_factory()
+      answered = False
       try:
         ident = await link.connect()
+        answered = True
+        status.answering()
         log(f'connected: {ident}')
         if not checked:
           health = await health_check(link, root, drive_id)
@@ -299,6 +371,7 @@ async def run(root: Path, drive_id: str, log) -> None:
         await poll(link, session, should_run=lambda: enabled(root))
       except Exception as e:
         log(f'link lost: {type(e).__name__}: {e}')
+        status.lost(e, answered)
       finally:
         session.disconnected()
         session.maybe_write(time.monotonic(), period=0.0)
