@@ -1,1 +1,7 @@
+<<<<<<< HEAD
 {"protected_inventory_sha256": "b84d78886c9cd6bb22c247e82b176a5936e16852c748b13db6a9998ff125948f", "schema_version": 1}
+||||||| 55d0521070
+{"protected_inventory_sha256": "ac58bef07f47d67b95ed6c498c8a5bfe1354920d25a8bef53c0a5c26fa06703e", "schema_version": 1}
+=======
+{"protected_inventory_sha256": "8ea40ae36da446d44a5f91486b4a872fd73a2826b29b43533692237338859283", "schema_version": 1}
+>>>>>>> upstream/testing

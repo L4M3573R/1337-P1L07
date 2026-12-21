@@ -12,6 +12,7 @@ from collections.abc import Callable
 
 from openpilot.starpilot.galaxy.remote import RemotePairing
 from openpilot.starpilot.galaxy.frpc_asset import bundled_frpc_path
+from openpilot.starpilot.galaxy.window_scaling import WindowScaling
 
 
 def frpc_binary() -> str | None:
@@ -32,14 +33,28 @@ def network_route() -> str | None:
 
 
 def supervise_tunnel(stop: threading.Event, pairing: RemotePairing, *, remote_port: int = 8084, auth_port: int = 8083,
-                     route: Callable[[], str | None] = network_route) -> None:
+                     route: Callable[[], str | None] = network_route, scaling: WindowScaling | None = None,
+                     interval: float = 1) -> None:
+  scaling = scaling if scaling is not None else WindowScaling()
+  reconnect = threading.Event()
+
+  # the probe can take seconds, so it stays out of the tunnel loop
+  def guard():
+    while not stop.wait(interval):
+      if scaling.update():
+        reconnect.set()
+
+  guard_thread = threading.Thread(target=guard, name='galaxy-window-scaling', daemon=True)
+  guard_thread.start()
   process = None
   active_slug = None
   active_route = None
   config_path = None
   next_spawn, retry_s, spawned_at = 0.0, 1.0, 0.0
   try:
-    while not stop.wait(1):
+    while not stop.wait(interval):
+      restart = reconnect.is_set()
+      reconnect.clear()
       record = pairing.read()
       slug = record['slug'] if record else None
       current_route = route()
@@ -48,8 +63,8 @@ def supervise_tunnel(stop: threading.Event, pairing: RemotePairing, *, remote_po
       # internet is.
       moved = current_route is not None and current_route != active_route
       exited = False
-      if process is not None and (slug != active_slug or moved or process.poll() is not None):
-        exited = process.poll() is not None and slug == active_slug and not moved
+      if process is not None and (restart or slug != active_slug or moved or process.poll() is not None):
+        exited = process.poll() is not None and slug == active_slug and not moved and not restart
         if process.poll() is None:
           process.terminate()
           try:
@@ -83,6 +98,7 @@ def supervise_tunnel(stop: threading.Event, pairing: RemotePairing, *, remote_po
         active_slug = slug
         active_route = current_route
   finally:
+    guard_thread.join(timeout=6)
     if process is not None and process.poll() is None:
       process.terminate()
       try:

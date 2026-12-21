@@ -1,3 +1,4 @@
+import { abortable } from "./polling.js"
 import { BluetoothTabs } from "./bluetooth-tabs.js"
 import { guardUnload } from "./unload-guard.js"
 import { GxNotice } from "./notice.js"
@@ -20,7 +21,7 @@ export function validControllersStatus(data) {
       typeof data.enabled !== "boolean" || typeof data.valid !== "boolean" || !HEX.test(data.revision) ||
       (data.speedUnit !== undefined && !["mph", "km/h"].includes(data.speedUnit)) ||
       !Array.isArray(data.devices) || data.devices.length > 32 || !Array.isArray(data.slots) || data.slots.length !== 13 ||
-      !Array.isArray(data.options) || data.options.length > 128 || !Array.isArray(data.bindings) || data.bindings.length > 128 ||
+      !Array.isArray(data.options) || data.options.length > 228 || !Array.isArray(data.bindings) || data.bindings.length > 128 ||
       typeof data.testing !== "boolean") return false
   if (!data.devices.every((device) => string(device?.id, 256) && device.id && string(device.name, 80) &&
       [3, 5].includes(device.bus))) return false
@@ -92,17 +93,17 @@ export class ControllersFeed {
     let accepted = false
     let failure = "Controller Buttons are unavailable. Reconnecting automatically…"
     try {
-      const response = await this.fetcher(payload === null ? "./api/controllers/status" : "./api/controllers/action", {
+      const response = await abortable(request.signal, () => this.fetcher(payload === null ? "./api/controllers/status" : "./api/controllers/action", {
         credentials: "same-origin", cache: "no-store", signal: request.signal,
         ...(payload === null ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }),
-      })
+      }))
       if (!this.active || generation !== this.generation || request.signal.aborted) return null
       if (response.status === 401) { this.stop(); this.unauthorized(); return null }
       if (response.status === 403) { failure = "Turn off the vehicle to change controller buttons."; throw new Error() }
       if (response.status === 409) { failure = "Controller settings changed. Reload them before saving."; throw new Error() }
       if (response.status === 429) { failure = "Controller is busy. Try again shortly."; throw new Error() }
       if (!response.ok) throw new Error()
-      const data = await response.json()
+      const data = await abortable(request.signal, () => response.json())
       if (!this.active || generation !== this.generation || request.signal.aborted) return null
       if (!validControllersStatus(data)) { failure = "Controller Buttons returned an unsupported status. Try again."; throw new Error() }
       this.status = data
