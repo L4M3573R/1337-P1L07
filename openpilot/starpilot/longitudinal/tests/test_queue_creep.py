@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from openpilot.starpilot.longitudinal import standing_gap
-from openpilot.starpilot.longitudinal.queue_creep import DONE_OVER_M, HOP_MAX_M, MAX_SPEED_MPS, Frame, QueueCreep, apply
+from openpilot.starpilot.longitudinal.queue_creep import DONE_OVER_M, HOP_MAX_M, MAX_SPEED_MPS, START_ACCEL, Frame, QueueCreep, apply
 
 STEP = 0.05
 STEP_NS = 50_000_000
@@ -319,3 +319,66 @@ def test_with_no_stop_held_a_lead_that_drives_off_is_the_planners_and_a_line_hol
   creep = QueueCreep()
   assert all(creep.update(frame(i, lead_m=GAP + 6.0, line_hold=True)) is None for i in range(40))
   assert creep.reason == 'line hold'
+
+
+def approach(short_m, *, v0=2.2, mpc=0.3, lead=lambda t: (0.0, 0.0), roll_in=True, seconds=25):
+  """The driving model brakes for a stop `short_m` farther back than the standing gap (2026-12-21, every light). The car
+  answers a command after a 0.3 s lag. Returns the trace and how many times the car came to a stand."""
+  creep, x, v, a_real, stands, trace = QueueCreep(), 0.0, v0, 0.0, 0, []
+  brake = -0.65
+  start = GAP + short_m + v0 ** 2 / (2 * -brake)
+  held = False
+  for i in range(int(seconds / STEP)):
+    lead_x, lead_v = lead(i * STEP)
+    held = v < 0.4 and (held or not creep.active)
+    plan = -1.0 if held else brake
+    a = creep.update(frame(i, hold=held, v_ego=v, standstill=v < 0.05, lead_m=start + lead_x - x, lead_mps=lead_v,
+                           plan_accel=plan, mpc_accel=mpc, roll_in=roll_in))
+    a_real += ((a if a is not None else plan) - a_real) * STEP / 0.3
+    was = v
+    v = max(0.0, v + a_real * STEP)
+    if v == 0.0:
+      a_real = max(a_real, 0.0)
+    stands += was > 0.0 and v == 0.0
+    x += v * STEP
+    trace.append((i * STEP, start + lead_x - x, v, a, creep.reason))
+  return trace, stands
+
+
+def test_a_stop_short_of_a_standing_car_is_finished_in_one_go():
+  for short_m in (2.1, 2.6, 3.4, 4.1, 4.3):          # the five recorded: stood 5.6 to 7.8 m back
+    trace, stands = approach(short_m)
+    assert stands == 1, (short_m, stands)
+    assert trace[-1][2] == 0.0 and GAP - 0.3 <= trace[-1][1] <= GAP + DONE_OVER_M + 0.1, (short_m, trace[-1])
+    speeds = [v for _, _, v, *_ in trace]
+    assert all(b <= a + 0.03 for a, b in zip(speeds, speeds[1:], strict=False)), short_m   # it only ever slows down
+    assert any(r == 'rolling in' for *_, r in trace)
+    _, before = approach(short_m, roll_in=False)
+    assert before == 2                                                                      # stop, inch up, stop
+
+
+def test_rolling_in_is_not_for_a_moving_lead_hard_braking_or_a_forced_stop_and_never_beats_the_follow_planner():
+  base = dict(hold=False, v_ego=1.5, standstill=False, lead_m=GAP + 5.0, plan_accel=-0.6, mpc_accel=0.4, roll_in=True)
+  for kw in (dict(lead_mps=1.0), dict(plan_accel=-1.5), dict(plan_accel=0.1), dict(roll_in=False), dict(mpc_accel=None), dict(v_ego=2.5),
+             dict(line_hold=True), dict(pedal=True), dict(lead_radar=False), dict(lead_m=GAP + 0.5), dict(mpc_accel=float('nan'))):
+    creep = QueueCreep()
+    assert all(creep.update(frame(i, **{**base, **kw})) is None for i in range(30)), kw
+  creep = QueueCreep()
+  out = [creep.update(frame(i, **{**base, 'mpc_accel': -0.4})) for i in range(30)]
+  assert creep.active and max(a for a in out if a is not None) <= -0.4
+
+
+def test_starting_from_standing_eases_in():
+  trace, _ = simulate(lambda t: (GAP + 4.0, 0.0), 12)
+  cmds = [a for _, _, _, a, _ in trace if a is not None]
+  assert cmds[0] <= START_ACCEL + 0.05
+  assert max(b - a for a, b in zip(cmds, cmds[1:], strict=False)) <= 0.6 * STEP + 1e-6
+
+
+def test_a_roll_up_does_not_brake_while_the_car_ahead_pulls_away_again():
+  """2026-12-21 17:04:55: rolling up, the lead went on at 1-3 mph, we braked to 0.7 mph and had to start again."""
+  def lead(t):
+    return (GAP + 2.2, 0.0) if t < 3.0 else (GAP + 2.2 + 0.8 * (t - 3.0), 0.8)
+  trace, _ = simulate(lead, 6)
+  after = [v for t, _, v, *_ in trace if 3.2 < t < 5.5]
+  assert min(after) >= after[0] - 0.05

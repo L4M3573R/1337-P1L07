@@ -64,6 +64,19 @@ MAX_GAP_NS = 150_000_000   # samples further apart than this start over
 # (driver, 2026-12-18). The hold now only STARTS a roll-up; one under way runs to the standing gap through the model's
 # flicker, handing back to the planner only when the lead drives off (faster than a creep) or the planner itself
 # wants to go faster.
+# Finishing the approach in one go (2026-12-21). The driving model stops 6-8 m behind a standing car, so at nearly every
+# light we came to a full stop, waited out DWELL_NS and lurched forward 2-4 m: "it still stops then moves up a tiny bit,
+# stops ... instead of just moving up" (drive 00000154 seg 7, 8, 10, 11, 42). Behind a car that already stands the
+# roll-up now takes over while we still roll at ROLL_IN_MPS or less: it lets the car coast on at the speed it has, never
+# faster, down to the standing gap. Only from the model's gentle braking (ROLL_IN_MAX_BRAKE: harder has a reason), and
+# never above the follow planner's own acceleration.
+ROLL_IN_MPS = 1.8          # 4 mph
+ROLL_IN_MIN_MPS = 0.3      # slower than this it stops first; the start from standing follows
+ROLL_IN_MAX_BRAKE = -1.2
+ROLL_IN_JERK = 1.5         # m/s3: letting go of the brake
+# From standing the command went from the full brake hold to ACCEL_MAX in one step and the car surged at 1.0-1.4 m/s2.
+START_ACCEL = 0.15
+START_JERK = 0.6
 
 
 @dataclass(frozen=True)
@@ -83,6 +96,9 @@ class Frame:
   lead_lateral_m: float
   stand_gap_m: float
   line_hold: bool = False    # a stop sign or a manual Force Stop holds at a line: never rolled past
+  plan_accel: float = 0.0    # what the planner asks for now
+  mpc_accel: float | None = None   # the follow planner's own acceleration; None: no rolling in
+  roll_in: bool = False      # nothing but the model's stop is slowing us (no Force Stop, no collision warning)
 
 
 class QueueCreep:
@@ -97,11 +113,14 @@ class QueueCreep:
     self.refused = False       # the lead jumped too far: not followed until this stop ends
     self.lead_peak = 0.0       # the lead's fastest since it last stood
     self.queue = False         # the lead slowed down again in a creep: a queue car, for the rest of this stop
+    self.accel = 0.0           # the last roll-up command: the next one rises from it by the jerk limit
+    self.coast_mps = None      # rolling in: the speed we had when we took over, not to be exceeded
     self.reason = 'idle'
 
   def _stop(self, reason, *, forget=False):
     self.active = False
     self.since_ns = 0
+    self.coast_mps = None
     if forget:
       self.rest_m, self.refused, self.advanced_m = None, False, 0.0
       self.lead_peak, self.queue = 0.0, False
@@ -110,7 +129,8 @@ class QueueCreep:
 
   def update(self, f: Frame) -> float | None:
     """The acceleration to roll up with, or None: the hold stays as it is."""
-    values = (f.v_ego, f.lead_prob, f.lead_m, f.lead_mps, f.lead_lateral_m, f.stand_gap_m)
+    values = (f.v_ego, f.lead_prob, f.lead_m, f.lead_mps, f.lead_lateral_m, f.stand_gap_m, f.plan_accel,
+              0.0 if f.mpc_accel is None else f.mpc_accel)
     if type(f.now_ns) is not int or not all(type(v) in (int, float) and math.isfinite(v) for v in values):
       return self._stop('bad input', forget=True)
     dt_ns = f.now_ns - self.last_ns
@@ -120,7 +140,9 @@ class QueueCreep:
       dt_ns = 0
     if f.line_hold:
       return self._stop('line hold', forget=True)
-    if not f.hold and not self.active:
+    rolling_in = (f.roll_in and f.mpc_accel is not None and ROLL_IN_MIN_MPS <= f.v_ego <= ROLL_IN_MPS and
+                  ROLL_IN_MAX_BRAKE <= f.plan_accel < 0.0 and abs(f.lead_mps) < REST_MPS)
+    if not f.hold and not self.active and not rolling_in:
       return self._stop('no hold', forget=True)
     if not f.engaged or f.pedal or not f.drive_gear:
       return self._stop('driver or not engaged', forget=True)
@@ -158,14 +180,18 @@ class QueueCreep:
     if self.rest_m is None:
       return self._stop('lead has not stood yet')
     over = min(self.rest_m, f.lead_m) - f.stand_gap_m          # up to where it last stood
+    pace = 0.0
     if not resting and f.lead_mps <= FOLLOW_MAX_LEAD_MPS and f.lead_m <= lead_max:
       # it creeps on: go with it, a little further back than behind a standing car, and only so far (further
       # behind a car that has shown it is in a queue)
       room = f.lead_m - f.stand_gap_m - FOLLOW_HEADWAY_S * f.lead_mps
       limit = QUEUE_FOLLOW_MAX_M if self.queue else FOLLOW_MAX_M
       over = max(over, min(room, limit - self.advanced_m))
+      if self.active and f.lead_m - f.stand_gap_m > DONE_OVER_M and limit - self.advanced_m > DONE_OVER_M:
+        # it pulls away from us: no braking now to start again in a second (still ending at the limit)
+        pace = min(f.lead_mps, max(f.v_ego, 0.0), GAIN * (limit - self.advanced_m))
     if not self.active:
-      if not f.standstill or over < START_OVER_M:
+      if not (f.standstill or rolling_in) or over < START_OVER_M:
         return self._stop('at the standing gap' if f.standstill else 'moving')
       if self.since_ns == 0:
         self.since_ns = f.now_ns
@@ -173,11 +199,25 @@ class QueueCreep:
         self.reason = 'confirming'
         return None
       self.active = True
-    if over <= DONE_OVER_M:
+      self.coast_mps = None if f.standstill else f.v_ego
+      self.accel = START_ACCEL if f.standstill else f.plan_accel
+    if over <= DONE_OVER_M and pace <= 0.0:
       return self._stop('arrived')
-    self.reason = 'rolling up' if resting else 'following the queue' if self.queue else 'following the creeping lead'
-    target = min(MAX_SPEED_MPS, GAIN * over)
-    return max(DECEL_MAX, min(ACCEL_MAX, target - f.v_ego))
+    if f.standstill or not resting:
+      self.coast_mps = None
+    if self.coast_mps is not None:
+      self.reason = 'rolling in'
+    else:
+      self.reason = 'rolling up' if resting else 'following the queue' if self.queue else 'following the creeping lead'
+    target = min(MAX_SPEED_MPS, max(GAIN * over, pace))
+    jerk = START_JERK
+    if self.coast_mps is not None:
+      target, jerk = min(target, self.coast_mps), ROLL_IN_JERK
+    accel = max(DECEL_MAX, min(ACCEL_MAX, target - f.v_ego, self.accel + jerk * dt_ns * 1e-9))
+    if self.coast_mps is not None and f.mpc_accel is not None:
+      accel = min(accel, f.mpc_accel)
+    self.accel = accel
+    return accel
 
 
 def frame_from(sm, cp, planner, detector, *, now_ns: int, stand_gap: float, force_stop=None) -> Frame | None:
@@ -188,7 +228,11 @@ def frame_from(sm, cp, planner, detector, *, now_ns: int, stand_gap: float, forc
     # a stop sign or a manual Force Stop holds at a line, not behind a car: never rolled past
     line_hold = any(getattr(owner, 'standstill_reason', None) in ('sign', 'manual') or getattr(owner, 'sign_confirmed', False)
                     for owner in (detector, force_stop) if owner is not None)
+    mpc_accel = getattr(planner, 'output_a_target_mpc', None)
     return Frame(
+      plan_accel=float(planner.output_a_target), mpc_accel=None if mpc_accel is None else float(mpc_accel),
+      roll_in=bool(not line_hold and not getattr(planner, 'fcw', True) and not planner.force_stop_plan.forcing and
+                   not planner.force_stop_plan.should_stop),
       now_ns=now_ns, hold=bool(planner.output_should_stop is True and not line_hold), line_hold=bool(line_hold),
       v_ego=float(car.vEgo), standstill=bool(car.standstill),
       drive_gear=car.gearShifter == structs.CarState.GearShifter.drive,

@@ -192,6 +192,7 @@ class LongitudinalPlanner:
     self.previous_manual_cruise_kph: float | None = None
     self.manual_cruise_step_until_ns = 0
     self.output_a_target = init_a
+    self.output_a_target_mpc = init_a   # 1337: the follow planner's own answer, a bound for the queue roll-up
     self.extra_boost_mps2 = 0.
     self.output_should_stop = False
 
@@ -472,6 +473,7 @@ class LongitudinalPlanner:
     action_t = action_delay + DT_MDL
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                               action_t=action_t)
+    self.output_a_target_mpc = float(output_a_target_mpc)
     output_should_stop_mpc = forecast_should_stop(
       self.CP, self.v_desired_trajectory, CONTROL_N_T_IDX, action_t,
       fallback=should_stop(v_ego, output_a_target_mpc, self.stop_speed))
