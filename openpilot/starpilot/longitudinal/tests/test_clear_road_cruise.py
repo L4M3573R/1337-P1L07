@@ -1,4 +1,5 @@
 """Clear-road cruise acceleration in full-time Experimental (2026-12-19: "set to 45 and it was sticking to 35")."""
+import math
 from types import SimpleNamespace as NS
 
 import pytest
@@ -10,6 +11,14 @@ MPH = 0.44704
 TIMES = [0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0]
 DT = 0.05
 NO_LEAD = NS(present=False, dRel=0.0)
+
+
+def car(gap, speed, *, radar=False, prob=0.0, accel=0.0):
+  return NS(present=True, dRel=gap, vLead=speed, aLeadK=accel, radar=radar, modelProb=prob)
+
+
+def seen(gap, speed, accel=0.0):
+  return car(gap, speed, radar=True, prob=0.99, accel=accel)
 
 
 def steady(v):
@@ -51,7 +60,7 @@ def test_a_sim_car_reaches_the_set_speed_where_the_model_alone_sticks_10_mph_und
   ({'lateral_accel': 1.2}, 'bend'),
   ({'model_speeds': [35 * MPH, 34 * MPH, 33 * MPH, 31 * MPH, 29 * MPH, 27 * MPH, 25 * MPH, 22 * MPH, 20 * MPH]}, 'model plans to slow'),
   ({'model_speeds': []}, 'model plans to slow'),
-  ({'leads': (NS(present=True, dRel=LEAD_NEAR_M - 5, vLead=35 * MPH), NO_LEAD)}, 'lead'),
+  ({'leads': (car(LEAD_NEAR_M - 5, 35 * MPH), NO_LEAD)}, 'lead'),
   ({'cruise_accel': float('nan')}, 'bad input'),
 ])
 def test_it_leaves_the_model_alone_whenever_the_road_is_not_clear(kw, reason):
@@ -65,7 +74,7 @@ def test_it_leaves_the_model_alone_whenever_the_road_is_not_clear(kw, reason):
 
 def test_a_far_lead_does_not_count_and_a_faster_model_is_kept():
   owner = ClearRoadCruise()
-  assert step(owner, leads=(NS(present=True, dRel=120.0, vLead=35 * MPH), NO_LEAD)) > 0
+  assert step(owner, leads=(car(120.0, 35 * MPH), NO_LEAD)) > 0
   assert step(owner, model_accel=1.3) == 1.3 and owner.reason == 'model fast enough'
 
 
@@ -115,7 +124,7 @@ def test_a_lead_at_the_edge_of_clear_does_not_pump_the_gas():
   for i in range(int(40 / DT)):
     v_lead = min(48.0, 45.0 + 0.2 * i * DT) * MPH
     out.append(step(owner, v=v, target_mps=50.3 * MPH, model_accel=0.05, cruise_accel=0.8, mpc_accel=0.8,
-                    leads=(NS(present=True, dRel=gap, vLead=v_lead), NO_LEAD)))
+                    leads=(car(gap, v_lead), NO_LEAD)))
     v += out[-1] * DT
     gap += (v_lead - v) * DT
   assert pumps(out) <= 1
@@ -127,8 +136,8 @@ def test_a_lead_we_are_closing_on_counts_as_nearer():
   v = 40 * MPH
   same, closing = ClearRoadCruise(), ClearRoadCruise()
   for _ in range(40):
-    kept = step(same, v=v, leads=(NS(present=True, dRel=75.0, vLead=v), NO_LEAD))
-    less = step(closing, v=v, leads=(NS(present=True, dRel=75.0, vLead=v - 6.0), NO_LEAD))
+    kept = step(same, v=v, leads=(car(75.0, v), NO_LEAD))
+    less = step(closing, v=v, leads=(car(75.0, v - 6.0), NO_LEAD))
   assert kept == pytest.approx(1.0) and less == 0.0 and closing.reason == 'lead'
 
 
@@ -143,8 +152,71 @@ def test_a_bend_and_the_set_speed_fade_the_boost_instead_of_switching_it():
     assert max(a - b for a, b in zip(out, out[1:], strict=False)) < 0.05
 
 
-@pytest.mark.parametrize('lead', [NS(present=True, dRel=float('nan'), vLead=15.0), NS(present=True, dRel=100.0, vLead=float('nan'))])
+@pytest.mark.parametrize('lead', [car(float('nan'), 15.0), car(100.0, float('nan'))])
 def test_a_lead_that_cannot_be_read_stops_the_boost(lead):
   owner = ClearRoadCruise()
   step(owner)
   assert step(owner, leads=(lead, NO_LEAD)) == 0.0 and owner.reason == 'bad input'
+
+
+def follow_accel(gap, v, v_lead, t_follow=1.45):
+  """A stand-in for the follow planner: closes to its following time."""
+  return max(-2.0, min(1.5, 0.08 * (gap - 4.0 - t_follow * v) + 0.6 * (v_lead - v)))
+
+
+def test_a_lead_that_pulls_away_is_kept_up_with():
+  """2026-12-22 bookmark 17:20:31: 30 mph on a 75 set, the car ahead at 33-38 mph went from 26 to 59 m away."""
+  def drive(help_on):
+    owner, v, gap, out = ClearRoadCruise(), 28 * MPH, 26.0, []
+    for i in range(int(30 / DT)):
+      v_lead = min(38.0, 33.0 + 0.5 * i * DT) * MPH
+      a = step(owner, v=v, target_mps=75 * MPH, model_accel=0.12, cruise_accel=1.0, mpc_accel=follow_accel(gap, v, v_lead),
+               model_speeds=[v + 0.1 * t for t in TIMES], leads=(seen(gap, v_lead), seen(gap + 0.5, v_lead)), enabled=help_on)
+      a = min(a, follow_accel(gap, v, v_lead))
+      v += a * DT
+      gap += (v_lead - v) * DT
+      out.append(a)
+    return gap / v, out
+  alone, _ = drive(False)
+  kept, out = drive(True)
+  assert alone > 2.5 and kept < 2.0
+  assert pumps(out) <= 1
+  assert max(b - a for a, b in zip(out, out[1:], strict=False)) <= RAMP_MPS3 * DT + 1e-6
+
+
+@pytest.mark.parametrize('leads', [
+  (car(30.0, 40 * MPH), NO_LEAD),                                      # no radar, not matched
+  (car(30.0, 40 * MPH, radar=True, prob=0.5), NO_LEAD),                # the camera does not agree
+  (seen(30.0, 35 * MPH - 1.6), NO_LEAD),                               # closing in on it
+  (seen(30.0, 40 * MPH, accel=-1.0), NO_LEAD),                         # it brakes
+  (seen(30.0, 40 * MPH), seen(20.0, 40 * MPH)),                        # another one nearer than it
+  (NO_LEAD, seen(30.0, 40 * MPH)),                                     # only the second
+])
+def test_a_near_lead_we_should_not_chase_leaves_the_model_alone(leads):
+  owner = ClearRoadCruise()
+  for _ in range(20):
+    assert step(owner, leads=leads) == 0.0 and owner.reason == 'lead'
+
+
+def test_keeping_up_never_beats_the_follow_planner_and_stops_with_the_model():
+  owner = ClearRoadCruise()
+  lead = (seen(30.0, 40 * MPH), NO_LEAD)
+  for _ in range(40):
+    out = step(owner, leads=lead, mpc_accel=0.35)
+  assert out == pytest.approx(0.35) and owner.reason == 'keeping up'
+  assert step(owner, leads=lead, mpc_accel=-0.4) == 0.0                # the planner takes the lower of the two itself
+  assert step(owner, leads=lead, model_stop=True) == 0.0
+  assert step(owner, leads=lead, model_accel=MAX_MODEL_BRAKE - 0.1) == MAX_MODEL_BRAKE - 0.1
+
+
+def test_a_lead_changing_pace_does_not_pump_the_gas():
+  owner, v, gap, out = ClearRoadCruise(), 60 * MPH, 45.0, []
+  for i in range(int(60 / DT)):
+    v_lead = (61.0 + 2.5 * math.sin(i * DT / 3.0)) * MPH
+    accel = 2.5 * MPH / 3.0 * math.cos(i * DT / 3.0)
+    mpc = follow_accel(gap, v, v_lead)
+    a = min(mpc, step(owner, v=v, target_mps=75 * MPH, model_accel=0.05, cruise_accel=0.8, mpc_accel=mpc, leads=(seen(gap, v_lead, accel), NO_LEAD)))
+    v += a * DT
+    gap += (v_lead - v) * DT
+    out.append(a)
+  assert pumps(out) <= 60 / (2 * math.pi * 3.0) * 2 + 1                 # at most the lead's own rhythm
