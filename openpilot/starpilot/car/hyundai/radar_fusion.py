@@ -7,8 +7,8 @@ information, so leadOne is fused in tandem instead:
 * Camera and radar agree: the radar track is the lead (stock behavior).
 * Radar hold: a track the camera has confirmed as the lead stays the lead through camera
   dropouts while it remains in the predicted path.
-* Radar pickup: while the camera has no confident lead, a moving track that has stayed in the
-  predicted path becomes the lead (or replaces a clearly farther held/low-confidence lead).
+* Radar pickup: while the camera has no confident lead, a track that has stayed in the predicted
+  path, moving the whole time, becomes the lead (or replaces a clearly farther held/low-confidence lead).
   A confident camera lead is never overridden by a closer radar track: on recorded drives those
   were almost always adjacent-lane cars crossing the predicted path during passes.
 
@@ -40,6 +40,11 @@ HOLD_PATH_HALF_WIDTH = 1.5    # m, slightly wider while holding an already-confi
 HOLD_MAX_FRAMES = 60          # model frames (3 s) a confirmed car is held without the camera
 PICKUP_MIN_FRAMES = 20        # model frames (1 s) a track must stay in path before pickup
 PICKUP_MIN_SPEED = 3.0        # m/s ground speed; slower returns need the camera
+PICKUP_MIN_SPEED_SHARE = 0.25 # ...and at least this share of our own speed
+# A fixed object overhead (sign, bridge) seems to move as we get to it: the radar measures speed along the line of sight,
+# and that line tilts up. 2026-12-22 17:35:01 (drive 00000159 seg 42): 75 mph on an empty road, a return in our path read
+# 1.0 m/s over the ground at 36 m, 3.0 at 17 m, was picked up there after a second in path and braked us at -3.5 m/s2 to
+# 71 mph. So the whole PICKUP_MIN_FRAMES must be at a moving car's speed, not only the last frame of it.
 PICKUP_MAX_DISTANCE = 100.0   # m
 PICKUP_MIN_DISTANCE = 2.0     # m
 PICKUP_CLOSER_MARGIN = 5.0    # m, pickup must be this much closer than the camera's lead
@@ -74,7 +79,7 @@ class _HeldLead:
 
 class TandemLeadPolicy:
   def __init__(self, turn_status: Callable[[], dict | None] = _turn_status) -> None:
-    self.in_path_frames: dict[int, int] = {}
+    self.in_path_frames: dict[int, int] = {}   # frames in the predicted path at a moving car's speed
     self.last_d_rel: dict[int, float] = {}
     self.held = _HeldLead()
     self.turn_status = turn_status
@@ -85,7 +90,8 @@ class TandemLeadPolicy:
     self.picked_id = -1       # the track that was the pickup lead last frame
     self.picked_drel = 0.0
 
-  def _update_in_path(self, tracks: dict, model) -> None:
+  def _update_in_path(self, tracks: dict, model, v_ego: float | None) -> None:
+    min_speed = PICKUP_MIN_SPEED if v_ego is None else max(PICKUP_MIN_SPEED, PICKUP_MIN_SPEED_SHARE * v_ego)
     for track_id in list(self.in_path_frames):
       if track_id not in tracks:
         del self.in_path_frames[track_id]
@@ -97,7 +103,9 @@ class TandemLeadPolicy:
       last = self.last_d_rel.get(track_id)
       jumped = last is not None and abs(track.dRel - last) >= PICKUP_KEEP_JUMP_M
       self.last_d_rel[track_id] = float(track.dRel)
-      if path_offset(track, model) < PATH_HALF_WIDTH and not jumped:
+      # the car already being followed keeps its frames as it slows to a stop
+      moving = track.vLead >= min_speed or track_id == self.picked_id
+      if path_offset(track, model) < PATH_HALF_WIDTH and moving and not jumped:
         self.in_path_frames[track_id] = self.in_path_frames.get(track_id, 0) + 1
       else:
         self.in_path_frames[track_id] = 0
@@ -132,7 +140,7 @@ class TandemLeadPolicy:
   def lead_one(self, base: dict[str, Any], tracks: dict, model, lead_prob: float, v_ego: float | None = None) -> dict[str, Any]:
     """Fuse radard's camera-gated leadOne (`base`) with the radar tracks. With v_ego, a stationary low-speed
     override lead the car will not reach (see the turn veto above) is dropped."""
-    self._update_in_path(tracks, model)
+    self._update_in_path(tracks, model, v_ego)
     present = bool(base.get('present', False))
     camera_confirmed = present and base.get('radar', False) and base.get('modelProb', 0.0) > CONFIRM_PROB
 

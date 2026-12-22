@@ -249,3 +249,43 @@ def test_a_slot_that_jumps_has_to_earn_its_frames_in_the_path_again():
   assert policy.in_path_frames[3] == 0
   run(policy, 2, NO_LEAD, {3: far})
   assert policy.in_path_frames[3] == 2                                # steady again: it counts up from there
+
+
+# 2026-12-22 17:35:01, 75 mph on an empty road, one radar frame each: range, speed over the ground (drive 00000159 seg 42)
+OVERHEAD = [(36.5, 1.0), (34.8, 0.9), (33.3, 1.1), (31.7, 1.1), (30.1, 1.1), (28.4, 1.2), (26.8, 1.2), (25.2, 1.4), (23.5, 1.4),
+            (22.0, 1.4), (20.6, 2.1), (18.7, 2.6), (17.2, 3.0), (15.7, 3.2), (14.4, 3.2), (12.9, 3.1), (11.4, 3.0), (9.9, 3.1)]
+
+
+def test_a_sign_overhead_that_seems_to_move_as_we_reach_it_is_not_a_car():
+  v_ego, policy = 33.4, rf.TandemLeadPolicy()
+  far = [(36.5 + 1.65 * i, 0.8) for i in range(30, 0, -1)]             # it had been in the path for a while
+  for d, v in far + OVERHEAD:
+    lead = policy.lead_one(NO_LEAD, {7: track(7, d, -0.4, v_lead=v, v_ego=v_ego)}, STRAIGHT, 0.001, v_ego=v_ego)
+    assert not lead['present'], (d, v)
+
+
+def test_an_overhead_object_is_refused_by_its_geometry_at_any_speed():
+  height = 6.0
+  for v_ego in (15.0, 20.0, 25.0, 30.0, 35.0):
+    policy, d = rf.TandemLeadPolicy(), 95.0
+    while d > 9.0:                                                    # the radar reads speed along the tilted line of sight
+      seems = v_ego * (1.0 - d / (d * d + height * height) ** 0.5)
+      assert not policy.lead_one(NO_LEAD, {7: track(7, d, v_lead=seems, v_ego=v_ego)}, STRAIGHT, 0.0, v_ego=v_ego)['present'], (v_ego, d)
+      d -= v_ego * DT_MDL
+
+
+def test_a_slower_car_the_camera_misses_is_still_picked_up_at_highway_speed():
+  policy = rf.TandemLeadPolicy()
+  lead = NO_LEAD
+  for i in range(rf.PICKUP_MIN_FRAMES):
+    lead = policy.lead_one(NO_LEAD, {3: track(3, 80.0 - i, v_lead=13.0, v_ego=33.0)}, STRAIGHT, 0.1, v_ego=33.0)
+  assert lead['present'] and policy.last_action == 'pickup'
+
+
+def test_a_picked_up_car_braking_to_a_stop_is_kept_at_speed():
+  policy, v, d, lead = rf.TandemLeadPolicy(), 25.0, 60.0, NO_LEAD
+  for i in range(140):
+    v_lead = max(0.0, 20.0 - 0.15 * i)
+    d -= 0.2
+    lead = policy.lead_one(NO_LEAD, {3: track(3, d, v_lead=v_lead, v_ego=v)}, STRAIGHT, 0.1, v_ego=v)
+  assert v_lead == 0.0 and lead['present'] and lead['radarTrackId'] == 3
