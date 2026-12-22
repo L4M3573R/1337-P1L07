@@ -67,13 +67,16 @@ MAX_GAP_NS = 150_000_000   # samples further apart than this start over
 # Finishing the approach in one go (2026-12-21). The driving model stops 6-8 m behind a standing car, so at nearly every
 # light we came to a full stop, waited out DWELL_NS and lurched forward 2-4 m: "it still stops then moves up a tiny bit,
 # stops ... instead of just moving up" (drive 00000154 seg 7, 8, 10, 11, 42). Behind a car that already stands the
-# roll-up now takes over while we still roll at ROLL_IN_MPS or less: it lets the car coast on at the speed it has, never
-# faster, down to the standing gap. Only from the model's gentle braking (ROLL_IN_MAX_BRAKE: harder has a reason), and
+# roll-up now takes over while we still roll at ROLL_IN_MPS or less: it lets the car coast on at the speed it has down to
+# the standing gap (faster only when that would take too long, ROLL_IN_GAIN). Only from the model's gentle braking (ROLL_IN_MAX_BRAKE: harder has a reason), and
 # never above the follow planner's own acceleration.
 ROLL_IN_MPS = 1.8          # 4 mph
 ROLL_IN_MIN_MPS = 0.3      # slower than this it stops first; the start from standing follows
 ROLL_IN_MAX_BRAKE = -1.2
 ROLL_IN_JERK = 1.5         # m/s3: letting go of the brake
+# Far back it may speed up again: bookmarked 2026-12-22 17:01:22 (drive 00000159 seg 8), the model crawled to a stop at
+# 1 mph 15 m behind the car ahead. Coasting on at that speed would take half a minute.
+ROLL_IN_GAIN = 0.25        # the speed it may take per meter to go as it takes over (4 m: 2 mph, 8 m and more: 4.5 mph)
 # From standing the command went from the full brake hold to ACCEL_MAX in one step and the car surged at 1.0-1.4 m/s2.
 START_ACCEL = 0.15
 START_JERK = 0.6
@@ -114,7 +117,7 @@ class QueueCreep:
     self.lead_peak = 0.0       # the lead's fastest since it last stood
     self.queue = False         # the lead slowed down again in a creep: a queue car, for the rest of this stop
     self.accel = 0.0           # the last roll-up command: the next one rises from it by the jerk limit
-    self.coast_mps = None      # rolling in: the speed we had when we took over, not to be exceeded
+    self.coast_mps = None      # rolling in: the speed not to be exceeded, set as we took over
     self.reason = 'idle'
 
   def _stop(self, reason, *, forget=False):
@@ -199,7 +202,7 @@ class QueueCreep:
         self.reason = 'confirming'
         return None
       self.active = True
-      self.coast_mps = None if f.standstill else f.v_ego
+      self.coast_mps = None if f.standstill else max(f.v_ego, min(MAX_SPEED_MPS, ROLL_IN_GAIN * over))
       self.accel = START_ACCEL if f.standstill else f.plan_accel
     if over <= DONE_OVER_M and pace <= 0.0:
       return self._stop('arrived')
@@ -212,7 +215,7 @@ class QueueCreep:
     target = min(MAX_SPEED_MPS, max(GAIN * over, pace))
     jerk = START_JERK
     if self.coast_mps is not None:
-      target, jerk = min(target, self.coast_mps), ROLL_IN_JERK
+      target, jerk = min(target, self.coast_mps), ROLL_IN_JERK if self.accel < 0.0 else START_JERK
     accel = max(DECEL_MAX, min(ACCEL_MAX, target - f.v_ego, self.accel + jerk * dt_ns * 1e-9))
     if self.coast_mps is not None and f.mpc_accel is not None:
       accel = min(accel, f.mpc_accel)

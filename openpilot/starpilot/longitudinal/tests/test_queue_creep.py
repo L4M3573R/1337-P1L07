@@ -321,11 +321,10 @@ def test_with_no_stop_held_a_lead_that_drives_off_is_the_planners_and_a_line_hol
   assert creep.reason == 'line hold'
 
 
-def approach(short_m, *, v0=2.2, mpc=0.3, lead=lambda t: (0.0, 0.0), roll_in=True, seconds=25):
+def approach(short_m, *, v0=2.2, brake=-0.65, mpc=0.3, lead=lambda t: (0.0, 0.0), roll_in=True, seconds=25):
   """The driving model brakes for a stop `short_m` farther back than the standing gap (2026-12-21, every light). The car
   answers a command after a 0.3 s lag. Returns the trace and how many times the car came to a stand."""
   creep, x, v, a_real, stands, trace = QueueCreep(), 0.0, v0, 0.0, 0, []
-  brake = -0.65
   start = GAP + short_m + v0 ** 2 / (2 * -brake)
   held = False
   for i in range(int(seconds / STEP)):
@@ -355,6 +354,17 @@ def test_a_stop_short_of_a_standing_car_is_finished_in_one_go():
     assert any(r == 'rolling in' for *_, r in trace)
     _, before = approach(short_m, roll_in=False)
     assert before == 2                                                                      # stop, inch up, stop
+
+
+def test_a_crawl_far_behind_a_standing_car_speeds_up_instead_of_creeping_on():
+  # bookmarked 2026-12-22 17:01:22: 1 mph, 15 m behind the car ahead, the model about to stand there
+  for short_m, v0 in ((11.0, 0.8), (8.0, 0.8), (11.0, 1.2)):
+    trace, stands = approach(short_m, v0=v0, brake=-0.2)
+    assert stands == 1, (short_m, v0, stands)
+    assert GAP - 0.3 <= trace[-1][1] <= GAP + DONE_OVER_M + 0.1, (short_m, v0, trace[-1])
+    assert max(v for _, _, v, *_ in trace) <= MAX_SPEED_MPS + 0.05
+    near = next(t for t, gap, *_ in trace if gap <= GAP + 1.0)
+    assert near - trace[0][0] <= 13.0, (short_m, v0, near)
 
 
 def test_rolling_in_is_not_for_a_moving_lead_hard_braking_or_a_forced_stop_and_never_beats_the_follow_planner():
