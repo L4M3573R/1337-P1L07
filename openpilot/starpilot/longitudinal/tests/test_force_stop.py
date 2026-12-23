@@ -414,6 +414,17 @@ class ForceStopTests(unittest.TestCase):
       self.assertFalse(plan.should_stop)
       self.assertFalse(plan.manual_hold)
 
+  def test_malformed_launch_cannot_expire_a_stop_but_resume_still_works(self):
+    stopped = frame(0, speed_mps=0., horizon_m=30., raw_model_stopped=True, standstill=True)
+    self.assertTrue(self.owner.step(stopped, self.tune).should_stop)
+    for tick in range(1, 61):
+      invalid = frame(tick, speed_mps=0., horizon_m=None, light=False, standstill=True,
+                      perception_available=False, invalid_launch_path=True)
+      self.assertTrue(self.owner.step(invalid, self.tune).should_stop)
+    resume = frame(61, speed_mps=0., horizon_m=None, light=False, standstill=True,
+                   perception_available=False, invalid_launch_path=True, resume_requested=True)
+    self.assertFalse(self.owner.step(resume, self.tune).should_stop)
+
   def test_moving_stop_hold_expires_after_two_seconds(self):
     for tick in range(15):
       self.owner.step(frame(tick, horizon_m=30.), self.tune)
@@ -704,6 +715,25 @@ class ForceStopTests(unittest.TestCase):
         self.assertAlmostEqual(approach_ceiling(tune, effective, .65, model), expected)
     self.assertGreater(approach_ceiling(tune, 200., .65, False), speeds[-1])
     self.assertAlmostEqual(approach_ceiling(vehicle_tune('OTHER'), 60., .65, True), math.sqrt(1.3 * 54))
+
+  def test_lightning_onset_builds_from_a_lift_off_into_the_profile(self):
+    tune = vehicle_tune('FORD_F_150_LIGHTNING_MK1')
+    distances, speeds = LIGHTNING_APPROACH
+    for mph in (37, 45, 55):
+      entry = mph / 2.237
+      with self.subTest(mph=mph):
+        for effective in (6., 10., 20., 30., 50.):
+          self.assertAlmostEqual(approach_ceiling(tune, effective, .65, False, entry), approach_ceiling(tune, effective, .65, False))
+        grid = [50. + i for i in range(400)]
+        ceilings = [approach_ceiling(tune, d, .65, False, entry) for d in grid]
+        self.assertTrue(all(b >= a - 1e-9 for a, b in zip(ceilings, ceilings[1:], strict=False)))
+        start = next(d for d, c in zip(grid, ceilings, strict=False) if c >= entry - 1e-6)
+        decels = [(ceilings[i + 1] ** 2 - ceilings[i] ** 2) / 2 for i in range(int(start) - 51)]
+        self.assertLess(decels[-1], .5)
+        self.assertGreater(decels[0], 1.2)
+        self.assertTrue(all(b <= a + 1e-6 for a, b in zip(decels, decels[1:], strict=False)))
+    self.assertAlmostEqual(approach_ceiling(tune, 100., .65, False, 10.), speeds[distances.index(100.)])
+    self.assertAlmostEqual(approach_ceiling(vehicle_tune('OTHER'), 60., .65, True, 20.), math.sqrt(1.3 * 54))
 
   def test_lightning_ceiling_drops_gradually_but_never_above_a_safe_stop(self):
     tune = vehicle_tune('FORD_F_150_LIGHTNING_MK1')

@@ -392,3 +392,18 @@ def test_a_roll_up_does_not_brake_while_the_car_ahead_pulls_away_again():
   trace, _ = simulate(lead, 6)
   after = [v for t, _, v, *_ in trace if 3.2 < t < 5.5]
   assert min(after) >= after[0] - 0.05
+
+
+def test_upstreams_queue_creep_stays_out_of_the_way_of_our_roll_up(monkeypatch):
+  """It lets go of the hold for one nudge and holds again once the car rolls: the two must not take turns."""
+  from types import SimpleNamespace
+  from openpilot.starpilot.longitudinal import enhanced_stop_runtime as esr
+  monkeypatch.setattr(esr, 'standstill_clear_horizon', lambda model: 20.0)
+  car = SimpleNamespace(standstill=True, leftBlinker=False, rightBlinker=False, steeringAngleDeg=0.0)
+  model = SimpleNamespace(action=SimpleNamespace(shouldStop=True))
+  for ours in (False, True):
+    owner = esr.EnhancedStopRuntime(SimpleNamespace())
+    owner.own_queue_rollup, owner.stopped_track = ours, 4
+    owner._takeoff_plan(car, model, True, True, False)
+    assert owner.plan.queue_creep is not ours
+    assert owner.plan.takeoff_light is ours

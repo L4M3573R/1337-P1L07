@@ -270,6 +270,7 @@ def starpilot_main():
   clear_road_log = ChangeLog('clear_road', min_gap_s=1.0)   # 1337: why the cruise acceleration does or does not lead
   if force_stop_owner is not None:
     force_stop_owner.policy.lead_stop_gap_m = queue_stand_gap
+    force_stop_owner.own_queue_rollup = queue_creep is not None
   from openpilot.starpilot.efficiency.experiment_host import ExperimentHost
   efficiency_host = ExperimentHost() if CP.openpilotLongitudinalControl else None   # self-learning fuel experiments
   from openpilot.starpilot.navigation.turn_speed import TurnSpeedHost
